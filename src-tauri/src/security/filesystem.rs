@@ -1979,7 +1979,30 @@ fn rename_at_no_replace(
     let (from_c, to_c) = (component_cstring(from)?, component_cstring(to)?);
     let (from_fd, to_fd) = (from_parent.as_raw_fd(), to_parent.as_raw_fd());
     if unsafe {
-        libc::renameat2(from_fd, from_c.as_ptr(), to_fd, to_c.as_ptr(), libc::RENAME_NOREPLACE)
+        // The self-contained musl runtime lacks the renameat2 wrapper.
+        // Use the same Linux syscall, directory handles and no-replace
+        // flag. Keep the existing fallback for unsupported file systems.
+        #[cfg(target_env = "musl")]
+        {
+            libc::syscall(
+                libc::SYS_renameat2,
+                from_fd,
+                from_c.as_ptr(),
+                to_fd,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        }
+        #[cfg(not(target_env = "musl"))]
+        {
+            libc::renameat2(
+                from_fd,
+                from_c.as_ptr(),
+                to_fd,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        }
     } != 0
     {
         let error = io::Error::last_os_error();
