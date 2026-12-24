@@ -1069,6 +1069,19 @@ impl ServerLink {
             .answered(results.iter().map(|r| r.file_name.as_str()))
     }
 
+    /// A short-lived background consumer went away. Release only its own
+    /// turn, keeping the late-reply checks for the next search.
+    pub(crate) fn expire_if_awaiting(&mut self, id: u64) {
+        if self
+            .search_replies
+            .awaiting
+            .as_ref()
+            .is_some_and(|a| a.ticket.request_id == id)
+        {
+            self.expire_search_reply(std::time::Duration::ZERO);
+        }
+    }
+
     /// Stop holding the next search behind a request the server has left
     /// unanswered for `wait`, returning its search id. Its answer, if it still
     /// comes before another request goes out, is credited to it.

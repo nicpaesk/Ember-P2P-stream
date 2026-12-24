@@ -502,6 +502,7 @@ async fn handle_command_inner(
     match cmd {
         NetworkCommand::SearchFiles {
             query,
+            batches,
             method,
             request_id,
             tx,
@@ -510,24 +511,34 @@ async fn handle_command_inner(
             exclude_hashes,
             owned_hashes,
         } => {
-            // Cancel the prior request while it is still `active_search_request`
-            // so cancel can clear the UDP queue and emit `search-complete`.
-            // Taking first used to skip both, leaving the old tab spinning and
-            // leftover UDP packets tagged under the new request.
-            if let Some(active) = state.active_search_request.as_mut() {
-                // Replaced rather than stopped: only this search can be
-                // continued, so the prior one's tab must not offer it.
-                active.continued = false;
-                let prior_id = active.request_id;
-                cancel_search_request(state, app_handle, prior_id);
+            let background = batches.is_some();
+            let mut packets = VecDeque::new();
+            let mut pending_tcp = None;
+            if background {
+                if state.background_searches.len() >= 4
+                    || batches.as_ref().is_some_and(|tx| tx.is_closed())
+                {
+                    return;
+                }
+            } else {
+                // Cancel the prior request while it is still `active_search_request`
+                // so cancel can clear the UDP queue and emit `search-complete`.
+                // Taking first used to skip both, leaving the old tab spinning and
+                // leftover UDP packets tagged under the new request.
+                if let Some(active) = state.active_search_request.as_mut() {
+                    // Replaced rather than stopped: only this search can be
+                    // continued, so the prior one's tab must not offer it.
+                    active.continued = false;
+                    let prior_id = active.request_id;
+                    cancel_search_request(state, app_handle, prior_id);
+                }
+                state.active_search_request = None;
+                // Only the latest search can be continued with Search More.
+                state.finished_search = None;
+                // Any second server request still queued belongs to that prior
+                // search, which is now gone; this one queues its own below.
+                state.server_followup_search = None;
             }
-            state.active_search_request = None;
-            // Only the latest search can be continued with Search More.
-            state.finished_search = None;
-            // Any second server request still queued belongs to that prior
-            // search, which is now gone; this one queues its own below.
-            state.server_followup_search = None;
-
             let mut tx = Some(tx);
             let mut local_results: Option<Vec<SearchResult>> = Some(Vec::new());
             let ui_file_type = search_filters.as_ref().and_then(|f| f.file_type.clone());
@@ -744,26 +755,40 @@ async fn handle_command_inner(
                             Vec::new()
                         },
                     };
-                    match conn.send_search_expr_bytes(ticket, &first_expr) {
+                    // Server replies have no id. A private query must never
+                    // overwrite the one deferred UI ticket or its More chain.
+                    let sent = if background
+                        && (conn.search_reply_outstanding()
+                            || state.pending_server_search.is_some()
+                            || state.server_followup_search.is_some())
+                    {
+                        pending_tcp = Some(first_expr);
+                        Ok(ed2k::server::SearchSend::Deferred)
+                    } else {
+                        conn.send_search_expr_bytes(ticket, &first_expr)
+                    };
+                    match sent {
                         Ok(_) => {
                             server_asked = true;
                             active_request.server_pending = true;
-                            state.server_search_more_due_at = None;
-                            state.server_search_more_requests = 0;
-                            state.pending_server_search = Some(PendingServerSearch {
-                                tx: None,
-                                results: Vec::new(),
-                                request_id,
-                                answered: false,
-                            });
-                            state.server_search_age = 0;
-                            // Queued only now that the first request is on the
-                            // wire: a write that failed leaves a connection in
-                            // no state to carry a second search, and nothing
-                            // else would ever retire the leg it opened.
-                            state.server_followup_search =
-                                followup_expr.map(|expr| (request_id, expr));
-                            if state.server_followup_search.is_some() {
+                            if !background {
+                                state.server_search_more_due_at = None;
+                                state.server_search_more_requests = 0;
+                                state.pending_server_search = Some(PendingServerSearch {
+                                    tx: None,
+                                    results: Vec::new(),
+                                    request_id,
+                                    answered: false,
+                                });
+                                state.server_search_age = 0;
+                                // Queued only now that the first request is on the
+                                // wire: a write that failed leaves a connection in
+                                // no state to carry a second search, and nothing
+                                // else would ever retire the leg it opened.
+                                state.server_followup_search =
+                                    followup_expr.map(|expr| (request_id, expr));
+                            }
+                            if !background && state.server_followup_search.is_some() {
                                 info!(
                                     "TCP server search started for '{query}', co-share request for {} hash(es) queued behind it",
                                     related_hashes.len()
@@ -808,6 +833,12 @@ async fn handle_command_inner(
                     &search_expr,
                     active_request.udp_search_expr_32.as_deref(),
                 ) {
+                    if background {
+                        if packets.len() < MAX_UDP_SEARCH_QUEUE {
+                            packets.push_back((packet, addr));
+                        }
+                        continue;
+                    }
                     if state.udp_search_queue.len() >= MAX_UDP_SEARCH_QUEUE {
                         dropped = dropped.saturating_add(1);
                         continue;
@@ -820,7 +851,10 @@ async fn handle_command_inner(
                         MAX_UDP_SEARCH_QUEUE, dropped,
                     );
                 }
-                if !state.udp_search_queue.is_empty() {
+                if background {
+                    active_request.udp_pending = !packets.is_empty();
+                    server_asked |= active_request.udp_pending;
+                } else if !state.udp_search_queue.is_empty() {
                     server_asked = true;
                     active_request.udp_pending = true;
                     state.server_udp_search_age = 0;
@@ -1055,6 +1089,21 @@ async fn handle_command_inner(
                 } else {
                     emit_search_notice(app_handle, request_id, "EmberNoKeyword");
                 }
+            }
+
+            if let Some(batches) = batches {
+                if server_asked || kad_started || active_request.ember_pending {
+                    state.background_searches.insert(
+                        request_id,
+                        BackgroundSearch {
+                            batches,
+                            request: active_request,
+                            packets,
+                            pending_tcp,
+                        },
+                    );
+                }
+                return;
             }
 
             if !kad_started {

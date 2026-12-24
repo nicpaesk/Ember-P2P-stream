@@ -7,6 +7,7 @@
 mod auth;
 mod config;
 mod ctl;
+pub(crate) mod stream;
 mod http;
 pub(crate) mod saved;
 pub(crate) mod uploads;
@@ -27,6 +28,8 @@ Usage:
                                        Set the web interface's password
   emberd ctl COMMAND...                Downloads and search from a shell;
                                        emberd ctl --help says more
+  emberd manifest [--config FILE]     Print the private Stremio URL
+  emberd rotate [--config FILE]       Revoke and replace it while stopped
   emberd --version                     Print the version
   emberd --help                        Print this
 
@@ -38,6 +41,10 @@ enum Command {
     Run { config: Option<PathBuf> },
     Passwd { config: Option<PathBuf>, stdin: bool },
     Ctl(Vec<String>),
+    Manifest {
+        config: Option<PathBuf>,
+        rotate: bool,
+    },
     Version,
     Help,
 }
@@ -60,7 +67,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 config = Some(PathBuf::from(value));
             }
             "--stdin" => stdin = true,
-            "run" | "passwd" if subcommand.is_none() => subcommand = Some(arg.as_str()),
+            "run" | "passwd" | "manifest" | "rotate" if subcommand.is_none() => {
+                subcommand = Some(arg.as_str())
+            }
             other => {
                 if let Some(value) = other.strip_prefix("--config=") {
                     config = Some(PathBuf::from(value));
@@ -73,6 +82,10 @@ fn parse(args: &[String]) -> Result<Command, String> {
     match subcommand {
         Some("passwd") => Ok(Command::Passwd { config, stdin }),
         _ if stdin => Err("emberd: --stdin only goes with passwd".to_string()),
+        Some("manifest" | "rotate") => Ok(Command::Manifest {
+            config,
+            rotate: subcommand == Some("rotate"),
+        }),
         _ => Ok(Command::Run { config }),
     }
 }
@@ -92,6 +105,15 @@ pub fn main() -> i32 {
         }
         Ok(Command::Run { config }) => run(config.as_deref()),
         Ok(Command::Passwd { config, stdin }) => passwd(config.as_deref(), stdin),
+        Ok(Command::Manifest { config, rotate }) => {
+            match prepare(config.as_deref()).and_then(|cfg| stream::print_manifest(&cfg, rotate)) {
+                Ok(()) => 0,
+                Err(message) => {
+                    eprintln!("{message}");
+                    2
+                }
+            }
+        }
         Ok(Command::Ctl(args)) => ctl::run(&args),
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
@@ -306,6 +328,17 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
     }
 
     let app = AppHandle::new(config.resource_dir.clone());
+    let stream = if config.emberstream.enabled {
+        match stream::bind(app.clone(), config.emberstream.clone(), &data_dir).await {
+            Ok(server) => Some(server),
+            Err(e) => {
+                error!("EmberStream could not start: {e}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
     let setup_app = app.clone();
     // As the desktop app runs it, on a thread outside the async runtime:
     // parts of it block on futures of their own.
@@ -335,11 +368,16 @@ async fn serve_until_stopped(config: config::Config) -> i32 {
 
     let web = Arc::new(http::Web::new(app.clone(), Arc::new(auth), &config));
     let (stop_web, stop_rx) = tokio::sync::watch::channel(false);
+    if let Some(server) = stream {
+        tokio::spawn(server.run(stop_rx.clone()));
+    }
     let address = http::display_address(config.listen);
     let scheme = if config.tls.is_some() { "https" } else { "http" };
     let web_config = config.clone();
     let mut server = tokio::spawn(async move { http::serve(web, &web_config, stop_rx).await });
-    if let Some(code) = setup_code {
+    if setup_code.is_some() && config.emberstream.enabled {
+        warn!("Read the web interface setup code in the data folder (emberd-setup-code).");
+    } else if let Some(code) = setup_code {
         warn!("");
         warn!("No password is set for the web interface yet. Open {scheme}://{address}");
         warn!("and enter this setup code to choose one: {code}");

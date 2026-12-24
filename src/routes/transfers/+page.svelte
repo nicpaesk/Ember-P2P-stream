@@ -369,6 +369,29 @@
   let columnMenu: { x: number; y: number; table: TableKey } | null = $state(null);
   let suppressHeaderClickUntil = 0;
 
+  type Playback = { status: 'buffering' | 'stalled' | 'playing'; offset: number };
+  let playback = $state<Record<string, Playback>>({});
+  onMount(() => {
+    if (!isServer) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function refreshPlayback() {
+      try {
+        const response = await fetch('/api/emberstream', { cache: 'no-store', signal: controller.signal });
+        if (response.status === 204) return;
+        playback = response.ok ? await response.json() : {};
+      } catch {
+        playback = {};
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refreshPlayback, 2000);
+    }
+    void refreshPlayback();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  });
+
   let mounted = false;
   let viewportCompactCleanup: (() => void) | null = null;
   onMount(() => {
@@ -2990,6 +3013,14 @@
   }
 
   function dlStatusLabel(t: Transfer): string {
+    const player = playback[t.file_hash.toLowerCase()];
+    if (player) {
+      if (player.status === 'playing') return m.emberstream_playing();
+      if (player.status === 'stalled' && (t.health === 'stalled' || !t.active_sources)) {
+        return m.emberstream_stalled();
+      }
+      return m.emberstream_buffering({ offset: formatSize(player.offset) });
+    }
     switch (t.status) {
       case 'active':
         if (downloadCoverageComplete(t)) return m.transfers_dl_status_finishing();

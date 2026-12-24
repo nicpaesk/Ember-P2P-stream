@@ -1032,6 +1032,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         },
         pending_keyword_searches: HashMap::new(),
         pending_server_search: None,
+        background_searches: HashMap::new(),
+        background_turn: false,
         active_search_request: None,
         finished_search: None,
         server_search_more_due_at: None,
@@ -1342,6 +1344,12 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         friend_search_followup_at: None,
         friend_search_followup_done: false,
         friend_reconnect_last: HashMap::new(),
+        #[cfg(feature = "server")]
+        tracker_registry: app_handle
+            .try_state::<SharedTrackerRegistry>()
+            .map(|registry| (*registry).clone())
+            .unwrap_or_default(),
+        #[cfg(not(feature = "server"))]
         tracker_registry: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         nat_info: ember::nat::NatInfo::unknown(),
         nat_probe_generation: 0,
@@ -3933,7 +3941,7 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
             // Throttled UDP global search: send one packet per 750ms tick
             _ = udp_search_timer.tick() => {
                 let __panic_result = std::panic::AssertUnwindSafe(async {
-                if let Some((queued_request_id, packet, addr)) = state.udp_search_queue.pop_front() {
+                if let Some((queued_request_id, packet, addr)) = next_search_packet(&mut state, &app_handle) {
                     let sock = server_udp.socket_handle();
                     if let Err(e) = sock.send_to(&packet, addr).await {
                         // Most common failures are transient ICMP-unreachable
@@ -3946,6 +3954,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
                         state.udp_sweep_last_sent = Some(addr);
                         // eMule SentUDPRequestNotification: only accept replies
                         // from IPs we successfully queried this search.
+                        if let (Some(bg), IpAddr::V4(ip)) =
+                            (state.background_searches.get_mut(&queued_request_id), addr.ip())
+                        {
+                            bg.request.udp_search_sent_ips.insert(ip);
+                        }
                         if let (Some(active), IpAddr::V4(ip)) =
                             (state.active_search_request.as_mut(), addr.ip())
                         {

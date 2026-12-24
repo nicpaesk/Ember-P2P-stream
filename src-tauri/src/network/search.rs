@@ -824,6 +824,54 @@ pub(super) struct PendingServerSearch {
     pub(super) answered: bool,
 }
 
+pub(super) struct BackgroundSearch {
+    pub(super) batches: mpsc::Sender<Vec<SearchResult>>,
+    pub(super) request: ActiveSearchRequest,
+    pub(super) pending_tcp: Option<Vec<u8>>,
+    pub(super) packets: VecDeque<(Vec<u8>, std::net::SocketAddr)>,
+}
+
+impl BackgroundSearch {
+    pub(super) fn deliver(&self, mut rows: Vec<SearchResult>) {
+        rows.truncate(512);
+        if !rows.is_empty() {
+            let _ = self.batches.try_send(rows);
+        }
+    }
+
+    pub(super) fn asked(&self, ip: Option<std::net::Ipv4Addr>) -> bool {
+        ip.is_some_and(|ip| self.request.udp_search_sent_ips.contains(&ip))
+    }
+}
+
+/// Keep global UDP pacing. Dropping a background receiver also reclaims its
+/// walks when a full command channel prevented an explicit cancellation.
+pub(super) fn next_search_packet(
+    state: &mut NetworkState,
+    app: &crate::host::AppHandle,
+) -> Option<(u64, Vec<u8>, std::net::SocketAddr)> {
+    let closed: Vec<_> = state
+        .background_searches
+        .iter()
+        .filter_map(|(&id, s)| s.batches.is_closed().then_some(id))
+        .collect();
+    for id in closed {
+        cancel_search_request(state, app, id);
+    }
+    state.background_turn = !state.background_turn;
+    if state.background_turn || state.udp_search_queue.is_empty() {
+        let next = state
+            .background_searches
+            .iter_mut()
+            .filter(|(_, s)| !s.packets.is_empty())
+            .min_by_key(|(_, s)| s.request.udp_search_sent_ips.len());
+        if let Some((&id, s)) = next {
+            return s.packets.pop_front().map(|(bytes, addr)| (id, bytes, addr));
+        }
+    }
+    state.udp_search_queue.pop_front()
+}
+
 #[derive(Clone)]
 pub(super) struct ActiveSearchRequest {
     pub(super) request_id: u64,
@@ -1984,6 +2032,9 @@ pub(super) fn finalize_removed_searches_with_keyword_results(
                                 filter_results_by_client_constraints(network_results, active);
                         }
                     }
+                    if let Some(bg) = state.background_searches.get(&request_id) {
+                        bg.deliver(std::mem::take(&mut network_results));
+                    }
                     local_results.extend(network_results);
                 }
             }
@@ -2282,6 +2333,11 @@ fn settle_stopped_continuation(request: &mut ActiveSearchRequest) {
 }
 
 pub(super) fn cancel_search_request(state: &mut NetworkState, app_handle: &crate::host::AppHandle, request_id: u64) {
+    if state.background_searches.remove(&request_id).is_some() {
+        if let Some(conn) = state.server_connection.as_mut() {
+            conn.expire_if_awaiting(request_id);
+        }
+    }
     // Drop in-flight Ember DHT keyword lookups for this request so a
     // cancelled search stops walking (not just unmapping bookkeeping while
     // FIND_VALUE continues until the 60s expiry).

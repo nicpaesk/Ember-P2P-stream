@@ -331,6 +331,21 @@ pub(in crate::network) async fn on_search_poll_tick(
             let Some(search) = state.search_manager.get(&sid) else { continue; };
             if search.completed { continue; }
             let Some(pending) = state.pending_keyword_searches.get(&sid) else { continue; };
+            if let Some(bg) = state.background_searches.get(&pending.request_id) {
+                let cursor = pending.last_streamed_count;
+                if cursor < search.results.len() {
+                    let rows = convert_search_results_matching(
+                        &search.results[cursor..],
+                        |ip| is_search_source_safe(state, ip),
+                        Some(&pending.query_expr),
+                    );
+                    bg.deliver(rows);
+                    if let Some(p) = state.pending_keyword_searches.get_mut(&sid) {
+                        p.last_streamed_count = search.results.len();
+                    }
+                }
+                continue;
+            }
             let unique_count = {
                 let unique: std::collections::HashSet<&kad::types::KadId> =
                     search.results.iter().map(|r| &r.id).collect();
@@ -743,6 +758,9 @@ pub(in crate::network) async fn on_search_poll_tick(
             } else {
                 Vec::new()
             };
+            if let Some(bg) = state.background_searches.get(&request_id) {
+                bg.deliver(std::mem::take(&mut network_results));
+            }
             // Already-streamed Kad hashes: push absolute availability
             // via lightweight events (no spam re-score / invoke flip).
             // Oneshot return keeps only fresh hashes + local hits.

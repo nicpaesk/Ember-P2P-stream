@@ -95,7 +95,7 @@ pub(in crate::network) async fn on_server_tick(
                         let count = results.len();
                         info!("Server returned {count} search results via poll");
                         let Some(ticket) = conn.take_search_reply(&results).filter(|ticket| {
-                            state
+                            state.background_searches.contains_key(&ticket.request_id) || state
                                 .pending_server_search
                                 .as_ref()
                                 .is_some_and(|pending| pending.request_id == ticket.request_id)
@@ -183,6 +183,10 @@ pub(in crate::network) async fn on_server_tick(
                             );
                         }
 
+                        if let Some(bg) = state.background_searches.get(&ticket.request_id) {
+                            bg.deliver(search_results);
+                            continue;
+                        }
                         if let Some(mut pending) = state.pending_server_search.take() {
                             let request_id = pending.request_id;
                             state.server_search_age = 0;
@@ -983,6 +987,27 @@ pub(in crate::network) async fn on_server_tick(
                         }
                     }
                     finished_search_requests.push(request_id);
+                }
+            }
+            if server_disconnect_reason.is_none()
+                && state.pending_server_search.is_none()
+                && state.server_followup_search.is_none()
+                && !conn.search_reply_outstanding()
+            {
+                for (&request_id, bg) in &mut state.background_searches {
+                    if bg.batches.is_closed() {
+                        continue;
+                    }
+                    if let Some(expr) = bg.pending_tcp.take() {
+                        let ticket = ed2k::server::SearchTicket {
+                            request_id,
+                            match_terms: bg.request.reply_match_terms.clone(),
+                        };
+                        if let Err(e) = conn.send_search_expr_bytes(ticket, &expr) {
+                            debug!("Private TCP search failed to send: {e}");
+                        }
+                        break;
+                    }
                 }
             }
             let more_for = state

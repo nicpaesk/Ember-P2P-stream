@@ -534,7 +534,8 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                     a.udp_pending
                         && src_ip.is_some_and(|ip| a.udp_search_sent_ips.contains(&ip))
                 });
-                if !allowed {
+                let background = state.background_searches.values().any(|s| s.asked(src_ip));
+                if !allowed && !background {
                     debug!(
                         "Ignoring unsolicited or late UDP search result from {addr}"
                     );
@@ -545,7 +546,7 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
 
                     debug!("UDP search returned {} results from {addr}", results.len());
                     let search_results: Vec<SearchResult> = results.iter().filter(|sr| {
-                        state
+                        background || state
                             .active_search_request
                             .as_ref()
                             .is_none_or(|a| a.reply_row_matches(&sr.file_name))
@@ -621,6 +622,31 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                             spam_reason_details: Vec::new(),
                         }
                     }).collect();
+                    let mut search_results = search_results;
+                    if background {
+                        for bg in state
+                            .background_searches
+                            .values()
+                            .filter(|s| s.asked(src_ip))
+                        {
+                            let rows = search_results
+                                .iter()
+                                .filter(|r| bg.request.reply_row_matches(&r.file.name))
+                                .cloned()
+                                .map(|mut r| {
+                                    r.origin_server_ip = Some(ip_str.clone());
+                                    r
+                                })
+                                .collect();
+                            bg.deliver(rows);
+                        }
+                        search_results.retain(|r| {
+                            state
+                                .active_search_request
+                                .as_ref()
+                                .is_some_and(|a| a.reply_row_matches(&r.file.name))
+                        });
+                    }
                     if search_results.len() < results.len() {
                         debug!(
                             "Dropped {} UDP row(s) from {addr} sharing no keyword with the search",
@@ -631,7 +657,7 @@ pub(in crate::network) async fn on_server_udp_ping_tick(
                     // binding kept alive across the call below) so the
                     // `dedup_streamed_batch` call can take `active_search_request`
                     // mutably afterward without fighting the borrow checker.
-                    let active_ctx = state.active_search_request.as_ref().map(|a| {
+                    let active_ctx = state.active_search_request.as_ref().filter(|_| allowed).map(|a| {
                         (
                             a.request_id,
                             a.file_type_filter.clone(),

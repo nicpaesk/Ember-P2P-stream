@@ -138,6 +138,7 @@ journalctl -u emberd                    # the setup code for the first visit</co
 
   <section id="install-tarball">
     <h2>Any Linux (tarball)</h2>
+    <p>This fork also offers <a href="https://github.com/nicpaesk/Ember-P2P-stream/blob/feature/emberstream/docs/emberstream.md">EmberStream for Stremio</a>. Its portable archive runs under your own account. The optional addon has a separate loopback listener.</p>
     <p>Download the tarball for your machine, <code>x86_64</code> or <code>aarch64</code>, and unpack it to <code>/opt/emberd</code>, so that <code>/opt/emberd/emberd</code> sits beside its <code>web/</code> and <code>resources/</code> folders. Then set up the user and the service, and set your folders before the first start:</p>
     <pre><code>sudo mkdir -p /opt/emberd
 sudo tar -xzf emberd-*-linux-$(uname -m).tar.gz -C /opt/emberd --strip-components=1

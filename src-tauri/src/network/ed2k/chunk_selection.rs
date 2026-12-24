@@ -4,6 +4,8 @@ use super::multi_source::DownloadSource;
 /// Rarest-first chunk selection matching eMule's CPartFile::GetNextRequestedBlock.
 /// Categorizes parts into 4 rarity zones based on source frequency counts.
 pub struct ChunkSelector {
+    #[cfg(feature = "server")]
+    pub(crate) playback_hash: Option<[u8; 16]>,
     pub part_frequency: Vec<u16>,
     pub total_sources: u16,
 }
@@ -11,6 +13,8 @@ pub struct ChunkSelector {
 impl ChunkSelector {
     pub fn new(part_count: usize) -> Self {
         Self {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![0; part_count],
             total_sources: 0,
         }
@@ -121,6 +125,17 @@ impl ChunkSelector {
         prefer_higher_availability: bool,
     ) -> Option<usize> {
         let part_count = self.part_frequency.len();
+
+        #[cfg(feature = "server")]
+        if let Some(hash) = self.playback_hash {
+            if let Some(i) = crate::server::stream::priority::choose(&hash, part_count, |i| {
+                !completed.get(i).copied().unwrap_or(false)
+                    && !in_progress.get(i).copied().unwrap_or(false)
+                    && source_available.get(i).copied().unwrap_or(false)
+            }) {
+                return Some(i);
+            }
+        }
 
         // Which parts preview wants first, if it is on at all.
         //
@@ -247,6 +262,8 @@ mod tests {
         // last part is marked done so the only preview candidate left is 0 and
         // the random tie-break cannot pick the other one.
         let selector = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![10, 10, 10],
             total_sources: 10,
         };
@@ -276,6 +293,8 @@ mod tests {
         // t1 = max((9 + 9) / 10, 3) = 3, so part 1 is very rare and parts 0
         // and 2 — the preview targets — are not.
         let selector = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![9, 1, 9],
             total_sources: 9,
         };
@@ -306,6 +325,8 @@ mod tests {
     #[test]
     fn a_claimed_part_is_still_offered_when_it_is_all_a_source_has() {
         let selector = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![0, 0, 4, 0, 0],
             total_sources: 4,
         };
@@ -419,6 +440,8 @@ mod tests {
     #[test]
     fn rarest_first_prefers_lowest_frequency_part() {
         let selector = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![4, 1, 3],
             total_sources: 4,
         };
@@ -439,6 +462,8 @@ mod tests {
     #[test]
     fn active_bonus_breaks_frequency_ties() {
         let selector = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![2, 2, 2],
             total_sources: 3,
         };
@@ -463,6 +488,8 @@ mod tests {
     #[test]
     fn active_chunk_outranks_a_nearer_to_complete_inactive_one() {
         let selector = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![2, 2],
             total_sources: 3,
         };
@@ -490,6 +517,8 @@ mod tests {
     #[test]
     fn frequency_only_breaks_ties_among_otherwise_equal_candidates() {
         let popular = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![199, 0],
             total_sources: 2000,
         };
@@ -512,6 +541,8 @@ mod tests {
 
         // Same zone, none active, identical completion: now rarity decides.
         let tied = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![7, 5, 9],
             total_sources: 2000,
         };
@@ -533,6 +564,8 @@ mod tests {
     #[test]
     fn nearest_to_completion_preferred_within_same_zone() {
         let selector = ChunkSelector {
+            #[cfg(feature = "server")]
+            playback_hash: None,
             part_frequency: vec![2, 2, 2],
             total_sources: 3,
         };

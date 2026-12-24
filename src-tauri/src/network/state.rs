@@ -210,6 +210,8 @@ pub(super) struct NetworkState {
     /// Pending server TCP search: when we send OP_SEARCHREQUEST, store the results here
     /// until the server tick receives OP_SEARCHRESULT.
     pub(super) pending_server_search: Option<PendingServerSearch>,
+    pub(super) background_searches: HashMap<u64, BackgroundSearch>,
+    pub(super) background_turn: bool,
     pub(super) active_search_request: Option<ActiveSearchRequest>,
     /// The latest search once it has finished, kept so Search More can
     /// continue it (`start_search_more`). Replaced by the next search and

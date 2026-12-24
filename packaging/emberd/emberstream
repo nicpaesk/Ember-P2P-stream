@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Portable per-user launcher. No service manager or installation prefix.
+set -euo pipefail
+umask 077
+here=$(cd -P -- "$(dirname -- "$0")" && pwd)
+export EMBER_DATA_DIR="${EMBER_DATA_DIR:-$HOME/.local/share/emberstream}"
+export EMBERD_CONFIG="${EMBERD_CONFIG:-$HOME/.config/emberstream/emberd.toml}"
+export EMBERD_RESOURCE_DIR="$here"
+export EMBERD_WEB_ROOT="$here/web"
+state=$EMBER_DATA_DIR
+pidfile="$state/emberd.pid"
+log="$state/console.log"
+fail() { echo "$*" >&2; exit 1; }
+case "${0##*/}" in
+  start.sh) action=start ;;
+  stop.sh) action=stop ;;
+  status.sh) action=status ;;
+  *) action=${1:-help}; if (( $# )); then shift; fi ;;
+esac
+preflight() {
+  [[ $(uname -sm) == 'Linux x86_64' ]] || fail 'Requires x86-64 Linux'
+  [[ -x "$here/emberd" && -r "$here/web/index.html" && -r "$here/resources/dbip-country-lite.mmdb" ]] || fail 'Incomplete extraction or missing execute permission'
+  "$here/emberd" --version || fail 'This binary cannot run here. Check the architecture, mount permissions and runtime in BUILD.'
+  [[ -w "$state" ]] || fail "State folder is not writable: $state"
+  if [[ ! -r /etc/ssl/certs/ca-certificates.crt && ! -d /etc/ssl/certs ]]; then
+    echo 'Check system CA trust for outbound HTTPS.' >&2
+  fi
+}
+running() {
+  [[ -r "$pidfile" ]] && read -r pid < "$pidfile" &&
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null &&
+    [[ /proc/$pid/exe -ef "$here/emberd" ]]
+}
+mkdir -p "$state"
+case "$action" in
+  init)
+    preflight
+    [[ $# -ge 1 && $# -le 3 ]] || fail 'Usage: ./emberstream init HTTPS_BASE [ADDON_PORT [WEB_PORT]]'
+    url=${1%/}; port=${2:-4712}; web=${3:-4711}
+    [[ "$url" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)?$ ]] || fail 'Expected a public HTTPS base URL without a token or manifest.json'
+    for value in "$port" "$web"; do
+      [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] && (( value <= 65535 )) || fail 'Invalid port'
+    done
+    [[ "$port" != "$web" ]] || fail 'Use different addon and admin ports'
+    mkdir -p "$(dirname "$EMBERD_CONFIG")"
+    [[ ! -e "$EMBERD_CONFIG" ]] || fail "Already configured. Edit $EMBERD_CONFIG instead."
+    (set -C; sed -e 's/^enabled = false/enabled = true/' -e "s|^public_url = .*|public_url = \"$url\"|" \
+      -e "s/^port = .*/port = $port/" -e "s/127.0.0.1:4711/127.0.0.1:$web/" \
+      "$here/emberstream.toml" > "$EMBERD_CONFIG")
+    echo "Edit $EMBERD_CONFIG for folders and buffering, then run ./start.sh"
+    ;;
+  preflight) preflight ;;
+  manifest|rotate)
+    [[ -r "$EMBERD_CONFIG" ]] || fail 'Run ./emberstream init first'
+    exec "$here/emberd" "$action" ;;
+  start)
+    preflight
+    [[ -r "$EMBERD_CONFIG" ]] || fail 'Run ./emberstream init first'
+    if running; then echo "Already running (PID $pid)"; exit 0; fi
+    mkdir "$state/starting" 2>/dev/null || fail "Launch in progress. Check $state/starting"
+    trap 'rmdir "$state/starting"' EXIT
+    if running; then echo "Already running (PID $pid)"; exit 0; fi
+    nohup "$here/emberd" </dev/null >>"$log" 2>&1 &
+    pid=$!
+    echo "$pid" > "$pidfile"
+    sleep 2
+    running || fail "Startup failed. See $log"
+    echo "Running (PID $pid). Private log at $log"
+    ;;
+  status)
+    if running; then echo "Running (PID $pid)"; else echo "Stopped"; exit 1; fi ;;
+  stop)
+    if ! running; then echo "Stopped"; exit 0; fi
+    kill -TERM "$pid"
+    for ((i=0;i<90;i++)); do
+      if ! running; then echo "Stopped"; exit 0; fi
+      sleep 1
+    done
+    fail "Still stopping. Check $log before replacing files." ;;
+  *) echo 'Usage: ./emberstream init HTTPS_BASE [ADDON_PORT [WEB_PORT]] | preflight | start | status | stop | manifest | rotate' ;;
+esac

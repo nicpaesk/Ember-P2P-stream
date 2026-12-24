@@ -1,0 +1,19 @@
+# Copy outside the application folder. The portable scripts do this on init.
+# They set EMBER_DATA_DIR to $HOME/.local/share/emberstream.
+[web]
+listen = "127.0.0.1:4711"
+
+[folders]
+# Absolute paths, outside the data folder. Defaults to ~/Downloads/Ember.
+# download = "/home/alice/Downloads/Ember"
+# shared = ["/home/alice/Videos"]
+
+[emberstream]
+enabled = false
+port = 4712
+public_url = "https://link.example.invalid"
+metadata_url = "https://v3-cinemeta.strem.io"
+search_seconds = 8
+wait_seconds = 25
+read_ahead_mib = 24
+sessions = 8

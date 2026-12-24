@@ -12,6 +12,57 @@ and a Docker image for both. CI checks, lints and tests it on every push.
 (emberp2p.org/emberd.html) covers installing, setting up and using it. A
 change here that a user would notice belongs there too.
 
+## EmberStream in this fork
+
+See [EmberStream](emberstream.md) for private Stremio installation on a
+Linux host or in a container. It defaults to off. Its separate loopback
+listener never mounts this server's browser routes or control socket.
+The portable package uses a static musl build. The glibc requirements
+below apply to the distribution packages.
+
+On the build host, install musl-tools in addition to the Linux build
+dependencies in the test workflow, then run from the repository root.
+
+```bash
+npm ci
+npm run build:web
+rustup target add x86_64-unknown-linux-musl
+export CC_x86_64_unknown_linux_musl=musl-gcc
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+cargo build --locked --release --config profile.release.package.ember.opt-level=2 \
+  --target x86_64-unknown-linux-musl --manifest-path src-tauri/Cargo.toml \
+  --no-default-features --features server --bin emberd
+EMBERSTREAM_PORTABLE=1 EMBERD_BINARY=src-tauri/target/x86_64-unknown-linux-musl/release/emberd \
+  bash packaging/emberd/package.sh "$(node -p "require('./package.json').version")" out
+```
+
+The portable package script rejects an ELF interpreter or a dynamic
+dependency. The source revision in BUILD should match the workflow run.
+For deterministic HTTP tests run
+`cargo test --manifest-path src-tauri/Cargo.toml --locked --no-default-features --features server --lib server::stream`.
+The controlled peer encodes real eD2K requests and uses the production
+writer, tracker and verification pass. It supplies bytes locally without a
+live peer connection. The silent test fixture can be recreated with
+`ffmpeg -f lavfi -i testsrc2=size=128x72:rate=8 -t 4 -an -c:v libx264 -pix_fmt yuv420p -g 8 -sc_threshold 0 -movflags +empty_moov+default_base_moof+frag_keyframe+skip_trailer -threads 1 pattern.mp4`.
+The test spaces the four independent video fragments across real eD2K
+parts with ISO BMFF free-space boxes. Set `EMBERSTREAM_TEST_FFMPEG=ffmpeg`
+on the test command to compare the decoded frames from both HTTP ranges
+with the first and third seconds of the original video.
+
+To exercise the extracted package on the build host, run the following
+with Docker or Podman. The test container starts with loopback only. It
+creates disposable credentials and checks private routing, local catalog
+search, range and full playback, rotation, restart and shutdown.
+
+```bash
+docker run --rm --network none --user 1000:1000 -e HOME=/home/ember \
+  --tmpfs /home/ember:rw,exec,uid=1000,gid=1000,mode=700 \
+  -v "$PWD/out/emberstream-linux-x86_64.tar.gz:/bundle.tar.gz:ro" \
+  -v "$PWD/packaging/emberd/smoke.sh:/smoke.sh:ro" \
+  -v "$PWD/src-tauri/tests/fixtures/pattern.mp4:/pattern.mp4:ro" \
+  debian:bookworm-slim bash /smoke.sh
+```
+
 ## What the user gets
 
 - **One program**, `emberd`. It needs no display, GTK or WebKit, runs as a

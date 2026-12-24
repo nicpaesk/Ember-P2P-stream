@@ -90,6 +90,13 @@ emulesource/
 
 # P2P runtime data files (written under the app data dir; also ignored if
 # someone points EMBER_DATA_DIR / runs with cwd inside the working tree)
+emberstream.key
+.emberstream-*
+emberd.pid
+emberd-setup-code
+emberd-cli-token
+emberd-secret.key
+/emberd.toml
 clients.met
 cryptkey.dat
 identity.json

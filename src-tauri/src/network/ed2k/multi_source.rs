@@ -33,6 +33,8 @@ use super::transfer::{
     PacketStreamDesynced,
 };
 
+#[cfg(all(test, feature = "server"))]
+pub(crate) mod playback_peer;
 mod feed_worker;
 mod web_worker;
 
@@ -3114,6 +3116,10 @@ impl MultiSourceDownload {
 
         let chunk_selector = {
             let mut cs = ChunkSelector::new(part_count);
+            #[cfg(feature = "server")]
+            {
+                cs.playback_hash = Some(self.file_hash);
+            }
             cs.update_frequencies(&self.sources);
             Arc::new(RwLock::new(cs))
         };
@@ -3180,9 +3186,16 @@ impl MultiSourceDownload {
                 let src_is_unknown = src.available_parts.is_empty();
 
                 let chosen_part = if src_is_unknown {
-                    (0..part_count).find(|&p| {
+                    #[cfg(feature = "server")]
+                    let wanted =
+                        crate::server::stream::priority::choose(&self.file_hash, part_count, |p| {
+                            !assigned[p] && !tracker_in_progress[p]
+                        });
+                    #[cfg(not(feature = "server"))]
+                    let wanted: Option<usize> = None;
+                    wanted.or_else(|| (0..part_count).find(|&p| {
                         !assigned[p] && !tracker_in_progress.get(p).copied().unwrap_or(false)
-                    })
+                    }))
                 } else {
                     cs.select_part(
                         &assigned,
@@ -9936,6 +9949,39 @@ async fn download_parts_from_source(
                     "stage:data_wait connection unusable after an abandoned read; reconnecting for the reopened parts",
                 ));
             }
+            // A peer may grant a slot minutes after its initial assignment.
+            // Recheck the latest seek before sending anything. Keep any
+            // pre-sent range on its original part, including on requeue.
+            #[cfg(feature = "server")]
+            if !peer_out_of_parts && pipelined_next.is_none() {
+                if let Some(wanted) = crate::server::stream::priority::cursor(file_hash) {
+                    if wanted != part_queue[queue_idx]
+                        && !peer_known_missing(wanted)
+                        && !mismatched_here.contains(&wanted)
+                        && (source_available.is_empty()
+                            || source_available.get(wanted).copied().unwrap_or(false))
+                        && (peer_supports_large_files
+                            || ((wanted as u64 + 1) * super::messages::PARTSIZE).min(file_size)
+                                <= u32::MAX as u64)
+                    {
+                        let mut t = tracker.write().await;
+                        if wanted < t.part_count
+                            && !t.is_part_complete(wanted)
+                            && t.claims_on(wanted) == 0
+                        {
+                            if let Some(pos) =
+                                part_queue[queue_idx..].iter().position(|&p| p == wanted)
+                            {
+                                part_queue.swap(queue_idx, queue_idx + pos);
+                            } else {
+                                ip_guard.release_locked(part_queue[queue_idx], &mut t);
+                                part_queue[queue_idx] = wanted;
+                            }
+                            ip_guard.claim_locked(wanted, &mut t);
+                        }
+                    }
+                }
+            }
             let part_idx = part_queue[queue_idx];
             queue_idx += 1;
             if peer_out_of_parts {
@@ -11593,6 +11639,52 @@ async fn download_parts_from_source(
 
                 // Pipeline refill when a request's worth of requested ranges
                 // completes. Ranges the peer skipped are asked for again first.
+                // Stop refilling the old window on a seek. Drain the peer's
+                // already-issued blocks, then cut a fresh batch on this same
+                // session. Never discard an outstanding cross-part request.
+                #[cfg(feature = "server")]
+                if pipelined_next.is_none() && sent_idx < batches.len() {
+                    if let Some(wanted) = crate::server::stream::priority::cursor(file_hash) {
+                        if wanted != part_idx
+                            && !peer_known_missing(wanted)
+                            && !part_queue.contains(&wanted)
+                            && !mismatched_here.contains(&wanted)
+                            && (source_available.is_empty()
+                                || source_available.get(wanted).copied().unwrap_or(false))
+                            && (peer_supports_large_files
+                                || ((wanted as u64 + 1) * super::messages::PARTSIZE).min(file_size)
+                                    <= u32::MAX as u64)
+                        {
+                            let mut t = tracker.write().await;
+                            if wanted < t.part_count
+                                && !t.is_part_complete(wanted)
+                                && t.claims_on(wanted) == 0
+                                && !t.is_part_complete(part_idx)
+                            {
+                                let expired = take_expired_ranges(&mut outstanding_ranges);
+                                requeue_expired_blocks(
+                                    &mut batches,
+                                    sent_idx,
+                                    &expired,
+                                    blocks_per_packet,
+                                );
+                                if !outstanding_ranges.is_empty() {
+                                    continue;
+                                }
+                                ip_guard.release_locked(part_idx, &mut t);
+                                ip_guard.claim_locked(wanted, &mut t);
+                                t.publish_in_flight_requests(ip_guard.worker, vec![]);
+                                // Leave the interrupted part eligible for
+                                // future selection, including a seek back.
+                                queue_idx -= 1;
+                                part_queue[queue_idx] = wanted;
+                                exit_reason = "playback_seek";
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 let expired = take_expired_ranges(&mut outstanding_ranges);
                 requeue_expired_blocks(&mut batches, sent_idx, &expired, blocks_per_packet);
                 if let Some(pending) = pipelined_next.as_mut() {
@@ -11998,6 +12090,10 @@ async fn download_parts_from_source(
                     .flat_map(|p| p.outstanding_ranges.iter().map(|range| range.start))
                     .collect();
                 pending_compressed.retain_outstanding(|start| still_outstanding.contains(&start));
+            }
+
+            if exit_reason == "playback_seek" {
+                continue;
             }
 
             if peer_out_of_parts {

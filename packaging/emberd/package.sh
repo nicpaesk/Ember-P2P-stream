@@ -63,6 +63,33 @@ place() {
   install -Dm644 "$geoip" "$root/resources/dbip-country-lite.mmdb"
 }
 
+# The portable archive is independent of the distro-specific deb and unit.
+# Use the same binary and web/resource layout as every other emberd package.
+if [[ ${EMBERSTREAM_PORTABLE:-0} == 1 ]]; then
+  [[ $arch == x86_64 ]] || { echo "Expected Linux x86-64" >&2; exit 1; }
+  if readelf -lW "$binary" | grep 'INTERP' || readelf -dW "$binary" | grep 'NEEDED'; then
+    echo "Expected the static musl server build" >&2
+    exit 1
+  fi
+  root="$stage/emberstream"
+  place "$root"
+  install -m755 "$here/emberstream" "$root/"
+  for action in start stop status; do
+    ln -s emberstream "$root/$action.sh"
+  done
+  install -m644 "$here/emberstream.toml" docs/emberstream.md LICENSE "$root/"
+  node "$here/notices.mjs" > "$root/NOTICES.txt"
+  printf 'emberd %s with EmberStream\nLinux x86_64, static musl\nSource %s\n' \
+    "$version" "${GITHUB_SHA:-$(git rev-parse HEAD)}" > "$root/BUILD"
+  chmod -R u+rwX,go+rX "$root"
+  archive="emberstream-linux-x86_64.tar.gz"
+  tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+    -czf "$out/$archive" emberstream
+  (cd "$out" && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
+  echo "$out/$archive"
+  exit 0
+fi
+
 name="emberd-${version}-linux-${arch}"
 place "$stage/$name"
 install -m644 "$here/emberd.toml" "$here/emberd.service" LICENSE "$stage/$name/"

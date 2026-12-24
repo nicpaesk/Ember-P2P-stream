@@ -23,6 +23,8 @@ struct FileConfig {
     key_file: Option<PathBuf>,
     resource_dir: Option<PathBuf>,
     #[serde(default)]
+    emberstream: super::stream::Config,
+    #[serde(default)]
     web: WebFile,
     #[serde(default)]
     folders: FoldersFile,
@@ -77,6 +79,7 @@ pub struct Config {
     pub web_root: PathBuf,
     pub listen: SocketAddr,
     pub tls: Option<Tls>,
+    pub emberstream: super::stream::Config,
     pub folders: Folders,
 }
 
@@ -157,6 +160,7 @@ fn resolve(
         shared: var_paths("EMBERD_SHARED_DIRS").unwrap_or(file.folders.shared),
         browse_under: var_paths("EMBERD_BROWSE_UNDER").unwrap_or(file.folders.browse_under),
     };
+    file.emberstream.validate(listen)?;
     let config = Config {
         path,
         data_dir,
@@ -165,6 +169,7 @@ fn resolve(
         web_root,
         listen,
         tls,
+        emberstream: file.emberstream,
         folders,
     };
     check_folders(&config)?;

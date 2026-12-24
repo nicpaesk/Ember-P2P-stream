@@ -1,5 +1,7 @@
 # Ember — Decentralized P2P File Sharing
 
+This fork adds [**EmberStream**](docs/emberstream.md), an optional private Stremio addon in `emberd`. Search eD2K, Kad, the Ember network and your library from Stremio. Play starts or reuses a transfer and seeks prioritize the next verified part. Only the server needs this fork. See the [installation guide](docs/emberstream.md) for portable Linux, Docker and Podman setup, or [build and test from source](docs/headless.md#emberstream-in-this-fork).
+
 Ember is a modern, open-source P2P file sharing client built on the **eMule KAD network** and **eD2K servers**. It is fully compatible with the existing eMule ecosystem while bringing a modern tech stack, improved source discovery, and a clean interface.
 
 It also runs a network of its own: the [**Ember Network**](#ember-network) is an encrypted, server-less overlay where Ember nodes find each other, publish their shared files, and resolve download sources over their own DHT. It is on by default and runs alongside KAD and eD2K rather than replacing them.

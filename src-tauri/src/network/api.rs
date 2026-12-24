@@ -28,6 +28,8 @@ pub struct SearchFilters {
 pub enum NetworkCommand {
     SearchFiles {
         query: String,
+        /// A private consumer receives each leg before UI deduplication.
+        batches: Option<mpsc::Sender<Vec<SearchResult>>>,
         method: SearchMethod,
         request_id: u64,
         tx: oneshot::Sender<Vec<SearchResult>>,

@@ -894,7 +894,7 @@ pub(in crate::network) async fn on_ember_search_tick(
             if let Some(kw) = state
                 .ember_keyword_searches
                 .get(&search_id)
-                .filter(|kw| !kad_reporting(kw.request_id))
+                .filter(|kw| !state.background_searches.contains_key(&kw.request_id) && !kad_reporting(kw.request_id))
             {
                 let _ = app_handle.emit(
                     "search-progress",
@@ -999,6 +999,11 @@ pub(in crate::network) async fn on_ember_search_tick(
             // A hash KAD or a server already streamed arrives as an
             // availability update rather than a second row for the
             // same file.
+            if let Some(bg) = state.background_searches.get(&request_id) {
+                note_ember_rows_shown(&mut state.ember_keyword_searches, request_id, &results, &[]);
+                bg.deliver(results);
+                continue;
+            }
             let resights = dedup_streamed_batch(
                 &mut state.active_search_request,
                 request_id,

@@ -202,6 +202,7 @@ pub fn router(web: Shared, web_root: &Path) -> Router {
         )
         .route("/api/restart", post(restart))
         .route("/api/invoke/{command}", post(invoke))
+        .route("/api/emberstream", get(playback_status))
         .route("/api/events", get(events))
         .route("/api/media/{*path}", get(media))
         .route("/api/file/{*path}", get(download))
@@ -212,6 +213,18 @@ pub fn router(web: Shared, web_root: &Path) -> Router {
         .layer(middleware::from_fn_with_state(web.clone(), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(web)
+}
+
+async fn playback_status(State(web): State<Shared>) -> Response {
+    use crate::host::Manager;
+    if web
+        .app
+        .try_state::<crate::network::ed2k::multi_source::SharedTrackerRegistry>()
+        .is_none()
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    super::stream::priority::status().await.into_response()
 }
 
 fn cookie_token(headers: &HeaderMap) -> Option<String> {

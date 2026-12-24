@@ -553,6 +553,12 @@ impl PartTracker {
         }
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn playback_path(&self, hash: &[u8; 16], size: u64) -> Option<PathBuf> {
+        (self.file_hash == *hash && self.file_size == size)
+            .then(|| self.met_path.with_extension(""))
+    }
+
     pub fn set_file_hash(&mut self, hash: [u8; 16]) {
         self.file_hash = hash;
     }

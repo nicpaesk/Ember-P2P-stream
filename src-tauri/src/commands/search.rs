@@ -735,6 +735,7 @@ pub async fn search_files(
         .network_tx
         .try_send(NetworkCommand::SearchFiles {
             query,
+            batches: None,
             method,
             request_id,
             tx,
