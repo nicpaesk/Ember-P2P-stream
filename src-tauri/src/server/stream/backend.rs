@@ -87,6 +87,25 @@ fn matches(t: &Transfer, video: &Video) -> bool {
             .is_none_or(|h| video.ember.is_empty() || h.eq_ignore_ascii_case(&video.ember))
 }
 
+fn transfer_location(
+    transfer: Transfer,
+    trackers: &SharedTrackerRegistry,
+    roots: Vec<String>,
+) -> Option<Location> {
+    if transfer.status == TransferStatus::Completed {
+        if let Some(path) = transfer.completed_path {
+            return Some(Location::Complete(path.into(), roots));
+        }
+    }
+    // As in Ember's Preview command, a trusted AICH master from a link
+    // or collection requires final verification, even for a verified part.
+    if transfer.expected_aich.is_some() {
+        return Some(Location::Pending);
+    }
+    let tracker = trackers.lock().get(&transfer.id).cloned()?;
+    Some(Location::Partial(tracker, roots))
+}
+
 pub(super) fn merge(rows: Vec<SearchResult>, local: Vec<SearchResult>) -> Vec<Video> {
     let valid = |mut r: SearchResult| {
         if r.is_spam
@@ -260,7 +279,6 @@ impl Backend for Ember {
     fn locate<'a>(&'a self, video: &'a Video, id: &'a str) -> BoxFuture<'a, Location> {
         Box::pin(async move {
             let state = self.0.state::<AppState>();
-            let roots = state.config.read().await.settings.configured_roots();
             if !id.is_empty() {
                 let t = state
                     .transfer_manager
@@ -269,22 +287,14 @@ impl Backend for Ember {
                     .get_transfer(id)
                     .cloned();
                 if let Some(t) = t.filter(|t| matches(t, video)) {
-                    if t.status == TransferStatus::Completed {
-                        if let Some(path) = t.completed_path {
-                            return Location::Complete(path.into(), roots);
-                        }
-                    }
-                    if let Some(tracker) = self
-                        .0
-                        .state::<SharedTrackerRegistry>()
-                        .lock()
-                        .get(id)
-                        .cloned()
-                    {
-                        return Location::Partial(tracker, roots);
+                    let roots = state.config.read().await.settings.configured_roots();
+                    let trackers = self.0.state::<SharedTrackerRegistry>();
+                    if let Some(location) = transfer_location(t, &trackers, roots) {
+                        return location;
                     }
                 }
             }
+            let roots = state.config.read().await.settings.configured_roots();
             let index = state.local_index.read().await;
             let path = index
                 .files_with_hash(&hex::encode(video.hash))
@@ -295,5 +305,32 @@ impl Backend for Ember {
                 None => Location::Pending,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_aich_requires_completion_even_with_a_live_tracker() {
+        let mut transfer: Transfer = serde_json::from_value(serde_json::json!({
+            "id": "test", "file_name": "movie.mp4", "file_hash": "ab".repeat(16),
+            "peer_id": "", "peer_name": "", "direction": "download", "status": "active",
+            "progress": 0.0, "speed": 0, "total_size": 1024, "transferred": 0, "started_at": 0
+        }))
+        .unwrap();
+        let trackers = SharedTrackerRegistry::default();
+        let tracker = PartTracker::new_empty(transfer.total_size, &PathBuf::from("movie.part"));
+        trackers
+            .lock()
+            .insert(transfer.id.clone(), Arc::new(RwLock::new(tracker)));
+        let locate = |t| transfer_location(t, &trackers, vec![]).unwrap();
+        assert!(matches!(locate(transfer.clone()), Location::Partial(..)));
+        transfer.expected_aich = Some("cd".repeat(20));
+        assert!(matches!(locate(transfer.clone()), Location::Pending));
+        transfer.status = TransferStatus::Completed;
+        transfer.completed_path = Some("movie.mp4".into());
+        assert!(matches!(locate(transfer), Location::Complete(..)));
     }
 }

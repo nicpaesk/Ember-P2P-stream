@@ -36,7 +36,9 @@ Paste the private manifest URL into Stremio's addon search or install-by-URL fie
 
 Open a movie or episode and choose an EmberStream result. For direct filename searches use the **EmberStream files** catalog in Search. A file in that catalog is a single playable item, including when its name describes a TV episode. Playback starts or reuses the normal download, including resuming a paused selection. Opening a title or a stream list leaves the queue alone. Check Transfers for buffering, missing sources and current progress. Closing the player releases its priorities. The download stays in Ember until you stop or cancel it.
 
-A seek can wait for an entire eD2K part (9,728,000 bytes), including a tail probe for the MP4 index. Playback needs a verified hashset or whole-file verification for a single part. Missing data can cause a retryable 503 or an interrupted stream. Retry Play if your client does not retry. Direct play requires compatible codecs and containers. Browser support differs from native player support. No transcoding or subtitle conversion is provided.
+A seek can wait for an entire eD2K part (9,728,000 bytes), including a tail probe for the MP4 index. Playback needs a verified hashset or whole-file verification for a single part. If a link or collection supplied a trusted AICH hash, playback waits until Ember verifies the entire download.
+
+Missing data can cause a retryable 503 or an interrupted stream. Retry Play if your client does not retry. Direct play requires compatible codecs and containers. Browser support differs from native player support. No transcoding or subtitle conversion is provided.
 
 ## Settings and upgrades
 
