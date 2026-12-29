@@ -3218,7 +3218,7 @@ fn parse_single_range(range: Option<&str>, length: u64) -> Result<Option<(u64, u
 /// row's file and not one a link inside the folder leads to. The folder itself
 /// may be listed through a link, a mapped drive or a short name: its row's
 /// path then resolves to the same place under what the folder resolves to.
-fn is_the_indexed_file(canonical: &std::path::Path, key: &str, roots: &[String]) -> bool {
+pub(crate) fn is_the_indexed_file(canonical: &std::path::Path, key: &str, roots: &[String]) -> bool {
     use crate::search::index::normalize_path_key;
     let opened = normalize_path_key(&canonical.to_string_lossy());
     opened == key

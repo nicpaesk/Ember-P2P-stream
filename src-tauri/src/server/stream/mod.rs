@@ -350,10 +350,15 @@ impl Server {
             let service = TowerToHyperService::new(self.routes.clone());
             tokio::spawn(async move {
                 let _permit = permit;
+                let header_wait = Duration::from_secs(10);
+                if !super::http::received_first_byte(&socket, header_wait).await {
+                    return;
+                }
+                let socket = super::http::playback_socket(socket);
                 let mut builder = hyper::server::conn::http1::Builder::new();
                 builder
                     .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(10));
+                    .header_read_timeout(header_wait);
                 // No request logging. Even malformed paths can contain credentials.
                 let _ = tokio::time::timeout(
                     Duration::from_secs(6 * 3600),

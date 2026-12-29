@@ -314,8 +314,13 @@ async fn real_http_verified_play_seek_retry_and_rename() {
     let _guard = crate::security::filesystem::test_registry_lock();
     let dir = temp_dir();
     let library = dir.join("media");
-    fs::create_dir_all(&library).unwrap();
-    let roots = vec![library.to_string_lossy().to_string()];
+    let inner = library.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let alias = inner.join("..");
+    let roots = vec![
+        library.to_string_lossy().to_string(),
+        alias.to_string_lossy().to_string(),
+    ];
     crate::security::filesystem::initialize_approved_roots(&dir, &roots).unwrap();
     let path = library.join("fixture.part");
     let bytes = media();
@@ -574,6 +579,11 @@ async fn real_http_verified_play_seek_retry_and_rename() {
     assert_eq!(all.headers()["accept-ranges"], "bytes");
     assert_eq!(all.bytes().await.unwrap(), bytes);
     assert_eq!(backend.starts.load(Ordering::Relaxed), 1);
+    // The configured root itself can resolve to the library under a different name.
+    *backend.final_path.lock() = Some(alias.join("Fixture (2).mp4"));
+    let aliased = get("bytes=0-31").await.unwrap();
+    assert_eq!(aliased.status(), 206);
+    assert_eq!(aliased.bytes().await.unwrap(), &bytes[..32]);
     #[cfg(unix)]
     {
         let escape = library.join("link.mp4");

@@ -140,7 +140,15 @@ impl Reader {
                     let (canonical, file) =
                         crate::security::filesystem::open_existing_approved(&path, &roots, false)
                             .ok()?;
-                    if canonical != path {
+                    // A library root can have an alias. Partial files must
+                    // still match the path held by the live tracker exactly.
+                    if complete {
+                        let key = crate::search::index::normalize_path_key(&path.to_string_lossy());
+                        if !crate::commands::sharing::is_the_indexed_file(&canonical, &key, &roots)
+                        {
+                            return None;
+                        }
+                    } else if canonical != path {
                         return None;
                     }
                     (path, file)

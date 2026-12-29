@@ -373,6 +373,23 @@ mod tests {
     }
 
     #[test]
+    fn web_hosts_do_not_override_emberstream_isolation() {
+        let text = r#"
+            [web]
+            hosts = ["admin.example"]
+            [emberstream]
+            enabled = true
+            public_url = "https://play.example"
+        "#;
+        let config = resolve(file(text), None, &with_env(&[])).unwrap();
+        assert_eq!(config.hosts.unwrap(), ["admin.example"]);
+        assert!(config.emberstream.enabled);
+        for listen in ["0.0.0.0:4711", "127.0.0.1:4712"] {
+            assert!(resolve(file(text), None, &with_env(&[("EMBERD_LISTEN", listen)])).is_err());
+        }
+    }
+
+    #[test]
     fn the_hosts_come_from_the_file_or_the_environment() {
         let hosts = |text: &str, env: &[(&str, &str)]| resolve(file(text), None, &with_env(env)).map(|c| c.hosts);
         assert_eq!(hosts("", &[]), Ok(None), "learned, unless told");

@@ -239,6 +239,19 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StallTimeout<S>
     }
 }
 
+/// Bound the wait for the first byte even before hyper starts its header timer.
+pub(super) async fn received_first_byte(stream: &tokio::net::TcpStream, wait: Duration) -> bool {
+    let mut first = [0u8; 1];
+    matches!(tokio::time::timeout(wait, stream.peek(&mut first)).await, Ok(Ok(n)) if n > 0)
+}
+
+/// Give a paused Stremio player the same write timeout as a signed-in web player.
+pub(super) fn playback_socket(
+    stream: tokio::net::TcpStream,
+) -> impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    StallTimeout::new(stream, WritePatience::new(SIGNED_IN_WRITE_WAIT))
+}
+
 async fn password_turn(web: &Web) -> Option<tokio::sync::OwnedSemaphorePermit> {
     tokio::time::timeout(PASSWORD_WAIT, web.password_work.clone().acquire_owned()).await.ok()?.ok()
 }
@@ -1298,10 +1311,7 @@ pub async fn serve(
                     }
                 },
                 None => {
-                    // A request's first byte within the header wait, whenever
-                    // hyper's own timer starts.
-                    let mut first = [0u8; 1];
-                    if !matches!(tokio::time::timeout(HEADER_WAIT, stream.peek(&mut first)).await, Ok(Ok(n)) if n > 0) {
+                    if !received_first_byte(&stream, HEADER_WAIT).await {
                         return;
                     }
                     let stream = StallTimeout::new(stream, patience);
