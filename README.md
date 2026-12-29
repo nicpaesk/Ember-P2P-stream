@@ -1,5 +1,7 @@
 # Ember — Decentralized P2P File Sharing
 
+**This is an unofficial fork of [Ember](https://github.com/untaimed18/Ember-P2P).** [nicpaesk](https://github.com/nicpaesk) maintains the [EmberStream Stremio addon](https://github.com/nicpaesk/Ember-P2P-stream/blob/feature/emberstream/docs/emberstream.md) independently of the Ember team on the `feature/emberstream` branch.
+
 Ember is a modern, open-source P2P file sharing client built on the **eMule KAD network** and **eD2K servers**. It is fully compatible with the existing eMule ecosystem while bringing a modern tech stack, improved source discovery, and a clean interface.
 
 It also runs a network of its own: the [**Ember Network**](#ember-network) is an encrypted, server-less overlay where Ember nodes find each other, publish their shared files, and resolve download sources over their own DHT. It is on by default and runs alongside KAD and eD2K rather than replacing them.
