@@ -258,8 +258,8 @@ async fn manifest(State(addon): State<Shared>, Path(key): Path<String>) -> Respo
         return StatusCode::NOT_FOUND.into_response();
     }
     Json(json!({
-        "id":"org.emberp2p.emberstream","name":"EmberStream","version":"1.0.0",
-        "description":"Private direct playback from emberd",
+        "id":"io.github.nicpaesk.emberstream","name":"EmberStream","version":"1.0.0",
+        "description":"Private direct playback from emberd. Unofficial addon by nicpaesk.",
         "types":["movie","series"],
         "resources":["catalog",
             {"name":"meta","types":["movie"],"idPrefixes":["es_"]},

@@ -46,7 +46,7 @@ grep -qi '<!doctype html' "$HOME/body"
 request 14712 404 /api/health GET
 request 14712 404 /invalid/manifest.json GET
 request 14712 200 "/$path/manifest.json" GET
-grep -q 'org.emberp2p.emberstream' "$HOME/body"
+grep -Fq '"id":"io.github.nicpaesk.emberstream"' "$HOME/body"
 request 14712 200 "/$path/catalog/movie/ember/search=EmberPattern.json" GET
 id=$(grep -Eo 'es_[a-f0-9]{32}_[0-9]+' "$HOME/body" | head -n 1)
 request 14712 200 "/$path/stream/movie/$id.json" GET

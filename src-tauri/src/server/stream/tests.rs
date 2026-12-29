@@ -404,10 +404,9 @@ async fn real_http_verified_play_seek_retry_and_rename() {
         .await
         .unwrap();
     assert_eq!(manifest.headers()["access-control-allow-origin"], "*");
-    assert_eq!(
-        manifest.json::<Value>().await.unwrap()["name"],
-        "EmberStream"
-    );
+    let manifest = manifest.json::<Value>().await.unwrap();
+    assert_eq!(manifest["id"], "io.github.nicpaesk.emberstream");
+    assert_eq!(manifest["name"], "EmberStream");
     let catalog = json_at(
         &client,
         &format!("{base}/catalog/movie/ember/search=Fixture%202020.json"),

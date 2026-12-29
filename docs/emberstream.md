@@ -1,6 +1,8 @@
 # EmberStream
 
-This fork of emberd adds an optional private Stremio addon. Only the computer running emberd needs the fork. The standard Web UI, transfer manager and peer protocols are unchanged. Use files you have permission to download and share. Ember is a peer-to-peer client and can upload the parts it receives.
+EmberStream is a private Stremio addon for an unofficial fork of [Ember](https://github.com/untaimed18/Ember-P2P). [nicpaesk](https://github.com/nicpaesk/Ember-P2P-stream) maintains it independently of the Ember team.
+
+Only the computer running emberd needs the fork. Use files you have permission to download and share. Ember is a peer-to-peer client and can upload the parts it receives.
 
 ## Install on a Linux server
 
@@ -37,6 +39,8 @@ Open a movie or episode and choose an EmberStream result. For direct filename se
 A seek can wait for an entire eD2K part (9,728,000 bytes), including a tail probe for the MP4 index. Playback needs a verified hashset or whole-file verification for a single part. Missing data can cause a retryable 503 or an interrupted stream. Retry Play if your client does not retry. Direct play requires compatible codecs and containers. Browser support differs from native player support. No transcoding or subtitle conversion is provided.
 
 ## Settings and upgrades
+
+**Upgrading from the previous addon ID?** After updating emberd, remove the old EmberStream entry in Stremio and reinstall it using the same private manifest URL. The new ID is `io.github.nicpaesk.emberstream`. You can keep your existing key.
 
 Edit `~/.config/emberstream/emberd.toml` and restart. Set absolute paths in `[folders]` for download and shared folders. The default download base is the user's Downloads/Ember. Keep media outside the private data directory. The supplied `emberstream.toml` shows the defaults. To use an existing emberd installation, copy just the [emberstream] section into its config, set enabled to true, supply the public URL and keep web.listen on loopback. The server supports `emberd manifest` and, while stopped, `emberd rotate` with the same --config option as emberd.
 
