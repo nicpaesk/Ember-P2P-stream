@@ -1092,6 +1092,9 @@ export interface AppSettings {
    *  storage (the search-history dropdown), and any existing history is
    *  cleared. Defaults to true. */
   save_search_history: boolean;
+  /** Ask before closing a search tab that has results or is still searching.
+   *  Close all asks either way. Defaults to true. */
+  confirm_close_search_tab: boolean;
   /** Deleting a file (the Library's Delete, Cancel on a finished download)
    *  removes it outright instead of moving it to the Recycle Bin / Trash.
    *  Turning it on asks for a native confirmation; declining leaves it off. */
@@ -1237,6 +1240,9 @@ export interface AppSettings {
   popups_channels: boolean;
   popups_feeds: boolean;
   popups_network: boolean;
+  /** Offer Undo after a download is cancelled or removed from the list, which
+   *  holds the cancel back until the offer is gone. Off sends it at once. */
+  offer_download_undo: boolean;
   /** Warnings asked not to be shown again; see `$lib/mutedNotices`. Written
    *  only by `setNoticeMuted`. May hold names from a later build. */
   muted_notices: string[];

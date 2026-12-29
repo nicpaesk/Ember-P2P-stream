@@ -170,7 +170,7 @@ rather than a longer old one.
 | 19 | `CHAT_EDIT_PLAIN_VERSION` | read only | Revision of a line, signed by its author; sent beside kind 65 from 1.7.5 to 1.7.8, read from older builds since |
 | 20 | `REACTION_PLAIN_VERSION` | in use | Batch of reactions |
 | 21 | `XFER_BLOCK_DATA_SEALED_VERSION` | in use | Block encrypted to the recipient alone |
-| 22 | `PRESENCE_BEACON_PLAIN_VERSION` | in use | Batch of signed presence beacons |
+| 22 | `PRESENCE_BEACON_PLAIN_VERSION` | in use | Batch of signed [presence beacons](#presence-beacons-22) |
 | 23 | `TYPING_PLAIN_VERSION` | in use | Typing indicator; one hop (`CHANNEL_TYPING_TTL` = 1), never stored or re-served |
 | 24 | — | retired | Stream frame with ports and address under the room key only; never shipped |
 | 25 | `XFER_STREAM_SEALED_VERSION` | in use | Transfer QUIC port, encrypted to the other end |
@@ -207,6 +207,64 @@ Retired numbers have no constant left in the code; the table is built from
 the comments beside the live constants and from the test that the retired
 attachment numbers are not read as transfers
 (`xfer_frames_do_not_decode_as_each_other`).
+
+### Presence beacons (22)
+
+`encode_channel_presence_beacons` / `decode_channel_presence_beacons`:
+`version(1) = 22 || count(1)`, then `count` entries of
+`PRESENCE_BEACON_ENTRY_LEN` (105) bytes, then, where any entry has one, a
+trailer of `count` key proofs of `PRESENCE_BEACON_PROOF_LEN` (8) bytes, zero
+for an entry without. At most `PRESENCE_BEACON_BATCH_MAX` (10) entries, 9 with
+proofs.
+
+| Offset | Len | Field | Notes |
+| --- | --- | --- | --- |
+| 0 | 1 | `flags` | bit 0 (`0x01`) departed; bit 1 (`0x02`) signed off, from 1.9.2 |
+| 1..33 | 32 | `member` | the member's Ed25519 key |
+| 33..41 | 8 | `timestamp` | `i64`, Unix seconds, by the member's clock |
+| 41..105 | 64 | `signature` | the member's |
+
+The signature covers `"ember-channel-presence-beacon-v1\0" || channel_id ||
+key_epoch(8) || member || timestamp || state(1)`
+(`presence_beacon_preimage`), and the proof is `BLAKE3_keyed(content_key,
+"ember-channel-presence-key-proof-v1\0" || channel_id || member || timestamp
+|| state(1))[..8]`. `state` is 0 for an ordinary beacon, 1 for a departure and
+2 for a sign-off (`BeaconState`), so nobody passing a beacon on can turn one
+into another. An entry that does not verify is dropped alone.
+
+**Signed off (from 1.9.2)** means that this device closed; its member is still
+in the room. A closing Ember sends one per room, alone in a frame with a full
+`ttl`, over the sessions it has open. A reader that holds the member on its
+roster shows them offline at once and keeps the row, passes the beacon on
+under a flood limit of its own (`PRESENCE_BEACON_FLOOD_MIN_SECS`) and carries
+it in its digests; one that does not hold them drops it. A sign-off older than
+`PRESENCE_FRESH_SECS` (20 minutes), or than the newest thing known of the
+member, is an old one played again, and is dropped and not passed on. A device
+that receives one under its own key, from another device of the same identity,
+does not pass it on either and announces itself again. Between two beacons
+the newer stands, and in one second a departure stands over a sign-off and a
+sign-off over an ordinary beacon (`beacon_superseded`). Anything the member
+signed later, a beacon, a chat line or a DHT presence record, ends it; nothing
+of the same second or earlier does. On starting, as on joining, the first two
+beacons that reach anybody go out alone with a full `ttl` as well, 45 seconds
+apart so that the second clears the flood limit, and a DHT presence record is
+due at once.
+
+**Silence.** Nothing is sent for a member who stops without signing off, so
+each reader judges it alone (`channel_presence::member_presence`). A digest
+holds its sender and the eight members it heard last, for one hop, so only
+with up to nine others there is everybody heard all the time: then a member
+heard live and silent for `PRESENCE_SILENT_SECS` (5 minutes) is offline. In a
+larger room, and wherever the silence may be the reader's own, they are
+offline `PRESENCE_FRESH_SECS` after they were last seen by any means. With one
+other member there, traffic from any Ember peer shows that the reader itself
+is online.
+
+**Builds before 1.9.2** read bit 0 of `flags` only and rebuild the preimage
+with a 0, so a sign-off fails its signature there and is dropped, with the
+rest of its frame read as usual; the member is shown until their last beacon
+ages out, as before. A flag bit given a meaning later has to change `state` in
+the same way.
 
 ## Extension frames
 
@@ -1395,9 +1453,11 @@ A republish or a leave counts as landed when any form it sent stored
 always goes out as v2 (every rotated epoch is at least 1), and from 1.7.5 to
 1.7.8 went out as v1 too. `SignedRecord::channel_presence_forms` and `channel_key_epoch_forms`
 build the forms; rotation, the owner's renewal
-(`republish_channel_key_epoch`, whose key read, DH and seals run on the
-blocking pool, `seal_epoch_records`) and an unban's re-seal
-(`reseal_current_epoch_to_member`) publish the same ones.
+(`queue_channel_key_epoch`, whose key read, DH and seals run on the
+blocking pool, `seal_epoch_records_to`) and an unban's re-seal publish the
+same ones. They are queued per room rather than published at once, and
+started a few at a time as the publish table has room
+(`drain_channel_epoch_handouts`).
 
 **What the transition gives away.** A key-epoch record's v2 and v1 copies
 went out together, stamped the same second and carrying the same envelope,
@@ -1741,9 +1801,15 @@ and is deleted at startup; a feed of ours published with one is published
 again, sealed.
 The list is shared hidden by its publisher and by every follower holding it,
 under the name `ember-feed-list`:
-served to whoever asks for its hash, with Ember source records, and never in
-the Library, a browse answer, a keyword record, KAD or a server. Its source
-records go out ahead of the library's, so a publisher with a large library
+served to whoever asks for its hash, and never in the Library, a browse
+answer, a keyword record, KAD or a server. Its publisher announces it with an
+Ember source record. A follower does so only while "Share files from this
+feed" is on for the feed, since the record shows that its identity, at its
+address, follows it; builds before this announced the list of every feed
+followed. Turned off, no more records go out, and those other nodes hold lapse
+within six hours. The publisher counts its followers by these records, so the
+count is a minimum: followers that do not share the feed's files are not seen.
+These source records go out ahead of the library's, so a publisher with a large library
 behind a firewall is found as a source of a new list within one publishing
 pass. A follower connected to the publisher as a friend also asks the friend
 directly. A fetch is given up after 30 minutes with no byte and no source
@@ -1902,7 +1968,8 @@ and has the BLAKE3 the list names; the table is rebuilt each minute and on
 every publish or delete, one rebuild at a time. Each request is checked
 again as an eMule upload is: the file must still be shared with everyone in
 the Library (when the Library can be read without waiting), not friends-only
-by `known.met`, and it is opened through the approved-root layer, inside a
+by `known.met`, not recorded as unshared (the Library can be behind that
+record), and it is opened through the approved-root layer, inside a
 shared or download folder and not through a link out of them. It answers `1`
 to an id it does not serve or a file that fails these, and `3` to one that
 cannot be opened there. A file whose chunk list is not cached is hashed for followers
@@ -1965,24 +2032,32 @@ and a routable IPv4.
 **Connecting.** In order, stopping at the first that works:
 
 1. *Direct:* the registered address and TCP port, as the feed stream's
-   secure TCP carrier, pinned to the publisher's node id.
+   secure TCP carrier, pinned to the publisher's node id. An address the
+   follower's IP filter, ban list or "Block private IPs" refuses is not
+   dialled, here or after a punch, and the next way is tried.
 2. *Hole punch:* the follower first registers presence for the publisher
    alone, under the pairwise capability their keys share (so the
    publisher's reply is admitted), then `POST /v4/punch/register` under the
    feed's capability. A publisher answers a punch from a non-friend only
    when its capability is one of its own feeds', only from an IP-bound
    (v4) registration whose proof verifies, at most 6 a minute and 2 from
-   one follower: it
+   one follower, and only toward an address its listeners would take a
+   connection from: never a banned one, nor, with "filter incoming
+   connections" on, one the IP filter blocks. While the filter's list is
+   still loading it leaves such a punch unacknowledged for its next poll.
+   Otherwise it
    acknowledges it, registers a reply to the follower, and dials it to open
    its NAT. The follower dials QUIC pinned to the publisher at the address
    the reply names, and the publisher's accept loop serves the feed stream.
 3. *Server relay:* an offer under the feed's capability whose sealed
    envelope names the purpose `feed-list`. The publisher accepts it only
    for one of its own feeds' capabilities, at most 2 at once
-   (`MAX_FEED_RELAY_SESSIONS`), runs the secure handshake as the responder
-   over the relay, and serves the feed stream for lists only, for at most
-   2 minutes. A 1.7.5 publisher drops an unknown purpose. Items never cross
-   the server relay.
+   (`MAX_FEED_RELAY_SESSIONS`) and one per follower, runs the secure
+   handshake as the responder over the relay, and serves the feed stream for
+   lists only, for at most 2 minutes. A follower that has not joined,
+   finished the handshake and asked within 30 seconds
+   (`FEED_RELAY_REQUEST_WAIT`) loses its session. A 1.7.5 publisher
+   drops an unknown purpose. Items never cross the server relay.
 
 Whichever connects, the follower asks for the list on the feed stream,
 checks the chunk list against the BLAKE3 the head names and every chunk
@@ -2195,6 +2270,9 @@ reads (see kind 2 above).
 
 - The plaintext frame numbers above, in use and retired. Nothing is reused;
   30–63 stay unassigned; new kinds of frame are extension frames.
+- The [presence beacon](#presence-beacons-22) entry and its two preimages.
+  1.9.2 gave flag bit 1 and `state` 2 a meaning, which builds before it drop
+  as an entry that does not verify.
 - The extension-frame layout, its signature preimage and `EXT_FLAG_DISPLAY`,
   and the rule that unknown kinds are relayed under chat's rules and counted
   when displayable.

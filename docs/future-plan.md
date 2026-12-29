@@ -134,7 +134,10 @@ Detail for every item here is in `ember-dht.md`: "Outstanding work" items 1,
   lookups over disjoint paths, as S/Kademlia does). Node ids are free, so one
   host can mint as many as it likes; most caps are keyed on address and /24,
   but the store's per-publisher caps are not. It is a version bump and a flag
-  day. *When:* before the overlay is worth attacking, or sooner if
+  day. Holding every slot nearest one key takes addresses in seven /24s, and
+  that does not rise as the overlay grows, so past a hundred nodes the first
+  condition here is no longer a distant one.
+  *When:* before the overlay is worth attacking, or sooner if
   `ember_dht_store_addr_ceiling` climbs together with `ember_dht_rate_limited`.
   Binding keyword keys to the signed name was built and backed out (it is in
   `git stash`), because it would make the stemming item above a wire break.
@@ -233,6 +236,14 @@ searches so the two timing rows can be compared, and keep the log, whose
 publish heartbeat has the unanswered split and "replication offered" that the
 page does not show.
 
+*Live, December 26, 2026* (one node over a week): verified contacts went from 40
+to 68, an overlay of a little over a hundred nodes, which is more than one
+routing table holds. Store failures rose from 8.8% to 15.2%, and a publish waited
+up to 540 seconds on its target lookup. 1.9.2 fixes what the audit of that found,
+without a wire change (`ember-dht.md`, "Growing past one table"). For the next
+reading: whether failures fall back and waits stay in seconds once most nodes run
+it.
+
 - **Offer records before sending them (`STORE_OFFER`)** — built for storer
   replication after 1.8.2 (`ember-dht.md`, item 7b). In `ember_sim` it cut the
   records replication sends after churn from 169,920 to about 2,300 and
@@ -249,7 +260,9 @@ page does not show.
   the worst case, close to an attack — 10 copies lost 29% of files with 30%
   gone, where 20 lost none. *When:* the live unanswered share stays well under
   today's 5.4%, and with a guard that returns to 20 copies on its own when
-  storers drop out. Not on an overlay this small while churn is this high.
+  storers drop out. Not while stores fail as often as on December 26 (15.2%):
+  read it again once most nodes run 1.9.2, and check the change in
+  `ember_sim_growth` at 200 nodes and more as well as in `ember_sim`.
 - **Source records without an address,** a separate release. Each file's
   record names only the publisher's identity and lasts a day, beside one
   short-lived address record per publisher: about a twelfth of today's source
@@ -267,7 +280,9 @@ page does not show.
 
 `ember_sim` models full storers (a shrunk key limit), storers leaving from one
 part of the keyspace, storer replication with newcomers joining, and offers.
-It does not model lookups or network delay. After 1.8.4 it can also run storer
+It does not model lookups or network delay; `ember_sim_growth` (1.9.2) does, on
+overlays of up to 500 nodes that outgrow one routing table, without STORE budgets
+or replication. After 1.8.4 `ember_sim` can also run storer
 replication on the live two-hour interval, on its simulated clock, which is
 what 1.8.3's replication bug needed: until then every record was due on every
 pass, so one holder's replication could never be seen standing in for the
@@ -425,6 +440,32 @@ type (#172). These wait:
   Ember network already has the first three, so agreeing on shared formats
   could let the two clients talk. A conversation first (eMule Qt discussion
   #91 and the specification), not a commitment to implement it.
+
+## 10. Requested in Channels, planned for 1.10.0
+
+Asked for in Ember's own channel on December 23 and 24, 2026. The extension
+list first: it is the smaller of the two and touches no downloads.
+
+- **Extensions that are never shared.** One box in Settings, such as
+  `nfo|txt|url`, separated by `|` as asked. The indexer already leaves out
+  Ember's own files and other programs' unfinished ones by name
+  (`is_excluded_share_file_name`), and the watcher asks the same question, so
+  the list belongs there. To settle: files shared already must be withdrawn as
+  soon as their extension is added, and offered again when it is taken off,
+  with their own sharing choices intact; whether a finished download of a listed
+  type still shows in the Library as unshared; and that running downloads,
+  which upload their finished parts, are not affected. Never deletes a file.
+- **Separate folders for temporary and completed downloads**, as eMule has:
+  unfinished files on a fast drive, finished ones on a large one. Both are
+  fixed today, as `Temp` and `Downloads` inside the download folder.
+  `storage::part_folders` already keeps a download where it started when the
+  folder changes, which is most of what a move needs. To settle: finishing
+  across drives, which copies rather than renames, so a full disk or a crash
+  part-way must leave the download whole; free space checked on both drives;
+  approval of each folder; category folders, which are inside the download
+  folder; the eMule import and its undo; and `emberd`'s config and Docker
+  volumes. *When:* with a test period of its own, since a mistake here costs
+  downloads.
 
 ## Considered and dropped
 

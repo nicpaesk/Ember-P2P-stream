@@ -75,6 +75,11 @@ const _: () = assert!(
     "a session must outlive the liveness ping interval, or every ping re-handshakes"
 );
 
+/// How far apart two unanswered requests must have been sent to count as two.
+/// A search sends several at once, and one burst lost on the way says nothing
+/// about the session. See [`NoiseSession::given_up`].
+const UNANSWERED_SPAN: Duration = Duration::from_secs(1);
+
 /// Maximum concurrent sessions before we start evicting oldest.
 const MAX_SESSIONS: usize = 4096;
 /// Ceiling on handshakes held aside pending proof they can decrypt.
@@ -289,6 +294,18 @@ const MAX_HANDSHAKE_PREFIXES: usize = 4096;
 const MALFORMED_HANDSHAKE_PER_SEC: u32 = 1024;
 const MALFORMED_HANDSHAKE_BURST: u32 = 1024;
 
+/// Handshakes a second kept for sources that echoed a valid retry cookie, and
+/// the burst above it, drawn on only once the budgets above are spent.
+///
+/// An IK initiation proves nothing about its source, so a spoofed flood across
+/// many prefixes can keep [`IK_HANDSHAKE_PER_SEC`] empty, and a peer that had
+/// proven its address was then refused along with the flood. An IK initiation
+/// cannot be asked for a cookie, since no deployed client would answer one. A
+/// quarter of the main budget, so the most CPU handshakes can take rises by a
+/// quarter and no more.
+const PROVEN_HANDSHAKE_PER_SEC: u32 = 64;
+const PROVEN_HANDSHAKE_BURST: u32 = 256;
+
 /// Bytes an `IK_INIT` adds around its payload, header included.
 const IK_MSG1_OVERHEAD: usize = HEADER_LEN + IK_MSG1_MIN_BODY;
 /// Bytes an `XX_MSG3` adds around its payload: the header, the sealed static
@@ -367,6 +384,27 @@ fn handshake_prefix(ip: IpAddr) -> IpAddr {
             IpAddr::V6(std::net::Ipv6Addr::from(octets))
         }
     }
+}
+
+/// The bucket for `prefix` in `budgets`, created full if there is none, with
+/// the oldest given up at [`MAX_HANDSHAKE_PREFIXES`].
+fn prefix_budget_for<'a>(
+    budgets: &'a mut HashMap<IpAddr, TokenBucket>,
+    order: &mut VecDeque<IpAddr>,
+    prefix: IpAddr,
+    now: Instant,
+) -> Option<&'a mut TokenBucket> {
+    if !budgets.contains_key(&prefix) {
+        while budgets.len() >= MAX_HANDSHAKE_PREFIXES {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            budgets.remove(&oldest);
+        }
+        budgets.insert(prefix, TokenBucket::full(HANDSHAKE_PREFIX_BURST, now));
+        order.push_back(prefix);
+    }
+    budgets.get_mut(&prefix)
 }
 
 /// X25519 public keys of small order, as libsodium lists them, compared with
@@ -449,6 +487,9 @@ struct NoiseSession {
     /// live throughout, which is what channel fan-out consults before choosing
     /// direct delivery over the relay. Only the peer can advance this.
     last_inbound: Instant,
+    /// When the first and the latest request sent on this session since the
+    /// peer was last heard from went out unanswered. See [`Self::given_up`].
+    unanswered: Option<(Instant, Instant)>,
     /// When this session's handshake completed, and unlike `last_activity` never
     /// touched again. Being able to order sessions by *arrival* rather than by use
     /// is what makes [`EmberTransport::trim_sessions_at`] correct — see there.
@@ -502,6 +543,7 @@ impl NoiseSession {
             remote_noise_pub,
             last_activity: now,
             last_inbound: now,
+            unanswered: None,
             established: now,
             ik_authenticated,
             addr_validated: false,
@@ -553,6 +595,33 @@ impl NoiseSession {
                 None
             }
         }
+    }
+
+    /// Note that a request sent at `sent_at` went unanswered, unless the peer
+    /// has been heard from since.
+    fn note_unanswered(&mut self, sent_at: Instant) {
+        if self.last_inbound >= sent_at {
+            return;
+        }
+        self.unanswered = Some(match self.unanswered {
+            Some((first, latest)) if first > self.last_inbound => (first.min(sent_at), latest.max(sent_at)),
+            _ => (sent_at, sent_at),
+        });
+    }
+
+    /// Whether nothing more should be sent on this session: two requests a
+    /// moment apart went unanswered, and the peer has not been heard from since
+    /// before the first.
+    ///
+    /// A peer that restarted has no half of this session and drops what we send
+    /// on it without a word, so everything went nowhere until a liveness ping
+    /// was missed, ten minutes later. The session is kept and still read, as a
+    /// peer that only lost our packets still sends on it and would not know to
+    /// dial again. Its next frame ends this, being later than the first request.
+    fn given_up(&self) -> bool {
+        self.unanswered.is_some_and(|(first, latest)| {
+            first > self.last_inbound && latest.saturating_duration_since(first) >= UNANSWERED_SPAN
+        })
     }
 
     /// Whether `nonce` is acceptable (not already seen, not older than the
@@ -1101,8 +1170,8 @@ pub struct EmberTransport {
     /// construction, so there was no short-circuit: one unproven remote
     /// datagram bought ~8192 comparisons on the network event loop.
     ///
-    /// Rows may name a digest the map no longer holds ([`Self::forget_handshake`],
-    /// the TTL sweep in [`Self::cleanup`]), and the same
+    /// Rows may name a digest the map no longer holds (an expired entry
+    /// replaced, the TTL sweep in [`Self::cleanup`]), and the same
     /// digest can appear twice if it is re-inserted after its TTL lapsed. Both
     /// are resolved at pop time by matching `seen_at`, so a stale row can never
     /// evict a fresher entry.
@@ -1176,6 +1245,12 @@ pub struct EmberTransport {
     /// a fresh burst for that prefix.
     prefix_budgets: HashMap<IpAddr, TokenBucket>,
     prefix_budget_order: VecDeque<IpAddr>,
+    /// What cookie-validated sources draw on once the budgets above are spent
+    /// (see [`PROVEN_HANDSHAKE_PER_SEC`]), and the prefix shares of it. Kept
+    /// apart from `prefix_budgets`, which spoofing within a prefix can empty.
+    proven_handshake_budget: TokenBucket,
+    proven_prefix_budgets: HashMap<IpAddr, TokenBucket>,
+    proven_prefix_budget_order: VecDeque<IpAddr>,
     /// What initiations that failed to read are charged instead of
     /// `handshake_budget`. See [`MALFORMED_HANDSHAKE_PER_SEC`].
     malformed_budget: TokenBucket,
@@ -1229,7 +1304,8 @@ struct RecentHandshake {
     /// dial has produced a session with that key: the peer's handshake was
     /// settled by ours and nothing waits on an answer to it. While our dial is
     /// still pending the tie-break refuses the repeat anyway, and if the dial
-    /// went nowhere the repeat is answered as though never seen.
+    /// went nowhere the repeat is answered as though never seen. A session we
+    /// had given up on, which is why we dialled, is not one the dial produced.
     refused_for: Option<[u8; 32]>,
 }
 
@@ -1288,6 +1364,9 @@ impl EmberTransport {
             handshake_budget: TokenBucket::full(IK_HANDSHAKE_BURST, Instant::now()),
             prefix_budgets: HashMap::new(),
             prefix_budget_order: VecDeque::new(),
+            proven_handshake_budget: TokenBucket::full(PROVEN_HANDSHAKE_BURST, Instant::now()),
+            proven_prefix_budgets: HashMap::new(),
+            proven_prefix_budget_order: VecDeque::new(),
             malformed_budget: TokenBucket::full(MALFORMED_HANDSHAKE_BURST, Instant::now()),
         }
     }
@@ -1305,19 +1384,12 @@ impl EmberTransport {
     /// else a token.
     fn take_handshake_token(&mut self, from: SocketAddr) -> bool {
         let now = Instant::now();
-        let prefix = handshake_prefix(from.ip());
-        if !self.prefix_budgets.contains_key(&prefix) {
-            while self.prefix_budgets.len() >= MAX_HANDSHAKE_PREFIXES {
-                let Some(oldest) = self.prefix_budget_order.pop_front() else {
-                    break;
-                };
-                self.prefix_budgets.remove(&oldest);
-            }
-            self.prefix_budgets
-                .insert(prefix, TokenBucket::full(HANDSHAKE_PREFIX_BURST, now));
-            self.prefix_budget_order.push_back(prefix);
-        }
-        let Some(prefix_budget) = self.prefix_budgets.get_mut(&prefix) else {
+        let Some(prefix_budget) = prefix_budget_for(
+            &mut self.prefix_budgets,
+            &mut self.prefix_budget_order,
+            handshake_prefix(from.ip()),
+            now,
+        ) else {
             return false;
         };
         if !prefix_budget.has_token(now, HANDSHAKE_PREFIX_PER_SEC, HANDSHAKE_PREFIX_BURST) {
@@ -1326,6 +1398,35 @@ impl EmberTransport {
         if !self
             .handshake_budget
             .take(now, IK_HANDSHAKE_PER_SEC, IK_HANDSHAKE_BURST)
+        {
+            return false;
+        }
+        prefix_budget.tokens -= 1;
+        true
+    }
+
+    /// [`Self::take_handshake_token`] for a source that echoed a valid cookie:
+    /// refused there, it may still draw on the reserve unproven sources cannot
+    /// reach, within its prefix's share of it.
+    fn take_proven_handshake_token(&mut self, from: SocketAddr) -> bool {
+        if self.take_handshake_token(from) {
+            return true;
+        }
+        let now = Instant::now();
+        let Some(prefix_budget) = prefix_budget_for(
+            &mut self.proven_prefix_budgets,
+            &mut self.proven_prefix_budget_order,
+            handshake_prefix(from.ip()),
+            now,
+        ) else {
+            return false;
+        };
+        if !prefix_budget.has_token(now, HANDSHAKE_PREFIX_PER_SEC, HANDSHAKE_PREFIX_BURST) {
+            return false;
+        }
+        if !self
+            .proven_handshake_budget
+            .take(now, PROVEN_HANDSHAKE_PER_SEC, PROVEN_HANDSHAKE_BURST)
         {
             return false;
         }
@@ -1470,7 +1571,11 @@ impl EmberTransport {
                         };
                     }
                     Some(target)
-                        if entry.from == from && self.sessions.contains_key(&(from, target)) =>
+                        if entry.from == from
+                            && self
+                                .sessions
+                                .get(&(from, target))
+                                .is_some_and(|session| !session.given_up()) =>
                     {
                         return HandshakeReplay::Seen {
                             response: Vec::new(),
@@ -1556,8 +1661,20 @@ impl EmberTransport {
     /// an initiation that genuinely produced nothing, wrong for one we refused
     /// on a budget, which would turn a single dropped packet into a whole
     /// replay window of them for a peer that is only retrying.
+    ///
+    /// Its row in the eviction order goes too. It is the newest one, as nothing
+    /// is recorded between the two calls. Left behind, a flood of refused
+    /// initiations grew the queue without bound between sweeps: eviction only
+    /// drains it once the map is at its cap, which refusals never fill.
     fn forget_handshake(&mut self, digest: &[u8; 32]) {
         self.recent_handshakes.remove(digest);
+        if self
+            .recent_handshake_order
+            .back()
+            .is_some_and(|(newest, _)| newest == digest)
+        {
+            self.recent_handshake_order.pop_back();
+        }
     }
 
     /// Check if a raw UDP packet is an Ember-encrypted packet.
@@ -1653,12 +1770,42 @@ impl EmberTransport {
     /// delivery use this so they never call `prepare_outgoing` in a way that
     /// starts a handshake and then claim the frame was sent.
     ///
-    /// Only a session whose address is proven counts, as only such a session
-    /// is sealed to (see [`Self::outgoing_session_mut`]).
+    /// Only a session whose address is proven, and that is not given up on,
+    /// counts, as only such a session is sealed to (see
+    /// [`Self::outgoing_session_mut`]).
     pub fn has_live_session(&self, addr: &SocketAddr, remote_noise_pub: &[u8; 32]) -> bool {
         self.sessions
             .get(&(*addr, *remote_noise_pub))
-            .is_some_and(|session| session.addr_validated)
+            .is_some_and(|session| session.addr_validated && !session.given_up())
+    }
+
+    /// Whether any identity holds a session at `addr` that it has proven it
+    /// receives at. A datagram from there may still be forged, but only by
+    /// someone who knows the peer's address and port.
+    pub fn has_proven_session_at(&self, addr: &SocketAddr) -> bool {
+        slots_at(&self.sessions, *addr).any(|(_, session)| session.addr_validated)
+    }
+
+    /// Which handshake produced the proven session with this identity at
+    /// `addr`. It changes when either end has had to start over, which a peer
+    /// that restarted always makes us do.
+    pub fn session_generation(&self, addr: &SocketAddr, remote_noise_pub: &[u8; 32]) -> Option<u64> {
+        self.sessions
+            .get(&(*addr, *remote_noise_pub))
+            .filter(|session| session.addr_validated)
+            .map(|session| session.generation)
+    }
+
+    /// Note that a request sent to this identity at `sent_at` went unanswered.
+    /// After two, with nothing heard from the peer since the first, the next
+    /// send dials it afresh (see [`NoiseSession::given_up`]).
+    ///
+    /// It costs the peer nothing, and nobody else can bring it about: only a
+    /// frame the peer never sent counts, and any it did send clears it.
+    pub fn note_unanswered(&mut self, addr: &SocketAddr, remote_noise_pub: &[u8; 32], sent_at: Instant) {
+        if let Some(session) = self.sessions.get_mut(&(*addr, *remote_noise_pub)) {
+            session.note_unanswered(sent_at);
+        }
     }
 
     /// Whether the one session identified by `remote_noise_pub` completed
@@ -1920,6 +2067,9 @@ impl EmberTransport {
     /// next frame, and sends inside that window cost an extra handshake. A
     /// session built by a crossed dial is the one case where they wait for
     /// the proof instead (see [`Self::crossing_holds`]).
+    ///
+    /// Nor one the peer has stopped answering on (see
+    /// [`NoiseSession::given_up`]), which is passed over for the same dial.
     fn outgoing_session_mut(
         &mut self,
         peer: SocketAddr,
@@ -1929,10 +2079,10 @@ impl EmberTransport {
             return self
                 .sessions
                 .get_mut(&(peer, *want))
-                .filter(|session| session.addr_validated);
+                .filter(|session| session.addr_validated && !session.given_up());
         }
         let slot = slots_at(&self.sessions, peer)
-            .filter(|(_, session)| session.addr_validated)
+            .filter(|(_, session)| session.addr_validated && !session.given_up())
             .max_by_key(|(_, session)| session.last_activity)
             .map(|(slot, _)| *slot)?;
         self.sessions.get_mut(&slot)
@@ -1982,12 +2132,20 @@ impl EmberTransport {
 
     /// Seal what a crossing held for this peer, once a session for it is
     /// proven: the peer has just been read on it, or it is one we dialled.
+    ///
+    /// One the peer has stopped answering on does not count. It is still here
+    /// when a peer that restarted dials us, with the session its handshake built
+    /// staged beside it, and what was sealed to it the peer could not read.
     fn release_crossing_hold(&mut self, from: SocketAddr, remote_noise_pub: &[u8; 32]) -> Vec<Vec<u8>> {
         let slot = (from, *remote_noise_pub);
         if !self.crossing_holds.contains_key(&slot) {
             return Vec::new();
         }
-        let Some(session) = self.sessions.get_mut(&slot).filter(|s| s.addr_validated) else {
+        let Some(session) = self
+            .sessions
+            .get_mut(&slot)
+            .filter(|s| s.addr_validated && !s.given_up())
+        else {
             return Vec::new();
         };
         let Some(hold) = self.crossing_holds.remove(&slot) else {
@@ -2075,10 +2233,14 @@ impl EmberTransport {
         // `trim_sessions_at` and `evict_one_session` already refuse to shed a
         // validated session for an unproven one; this closes the same-slot hole
         // in that reasoning.
+        //
+        // One the peer stopped answering on gives way to a handshake we started
+        // and it answered, which no replay can produce. Staged instead, every
+        // send until the peer's next frame would dial it again.
         let incumbent_is_proven = self
             .sessions
             .get(&slot)
-            .is_some_and(|existing| existing.addr_validated);
+            .is_some_and(|existing| existing.addr_validated && !(existing.given_up() && session.addr_validated));
         if incumbent_is_proven {
             if self.staged_sessions.len() >= MAX_STAGED_SESSIONS
                 && !self.staged_sessions.contains_key(&slot)
@@ -2237,6 +2399,12 @@ impl EmberTransport {
         });
         let live_prefixes = &self.prefix_budgets;
         self.prefix_budget_order
+            .retain(|prefix| live_prefixes.contains_key(prefix));
+        self.proven_prefix_budgets.retain(|_, bucket| {
+            !bucket.is_full(now, HANDSHAKE_PREFIX_PER_SEC, HANDSHAKE_PREFIX_BURST)
+        });
+        let live_prefixes = &self.proven_prefix_budgets;
+        self.proven_prefix_budget_order
             .retain(|prefix| live_prefixes.contains_key(prefix));
         // Swept alongside the map it indexes. Stale rows are harmless at pop
         // time but would otherwise accumulate for the life of the process, since
@@ -3309,11 +3477,27 @@ impl EmberTransport {
         // address still costs a keypair and two X25519 per msg1, and the cookie
         // is reusable for its whole lifetime, so without this a host at its
         // own address could stream fresh ephemerals at the network task
-        // unmetered. Same bucket as IK, since it is the same CPU.
-        if !self.take_handshake_token(from) {
-            trace!("Dropping XX msg1 from {from}: over the handshake budget");
+        // unmetered. Same bucket as IK, since it is the same CPU, with a
+        // reserve behind it that only a proven address may draw on.
+        let admitted = if cookie_ok {
+            self.take_proven_handshake_token(from)
+        } else {
+            self.take_handshake_token(from)
+        };
+        if !admitted {
+            trace!("Declining XX msg1 from {from}: over the handshake budget");
             self.forget_handshake(&handshake_digest);
-            return IncomingResult::Rejected;
+            if cookie_ok {
+                return IncomingResult::Rejected;
+            }
+            // A cookie is the way to that reserve, and an IK flood empties the
+            // handshake budget without touching the msg2 one that otherwise
+            // decides when to ask for it. A peer that does not know the packet
+            // ignores it, which leaves it where a silent drop did.
+            return IncomingResult::HandshakeResponse {
+                to: from,
+                packets: vec![self.xx_cookie_packet(from)],
+            };
         }
         let params = match NOISE_PATTERN_XX.parse::<snow::params::NoiseParams>() {
             Ok(p) => p,
@@ -5152,6 +5336,10 @@ mod tests {
             "a refused initiation must leave no replay-cache entry, or the peer's \
              retransmit is answered with silence for the whole replay window"
         );
+        assert!(
+            bob.recent_handshake_order.is_empty(),
+            "nor a row in the eviction order, which a refused flood would grow without bound"
+        );
 
         // The control: the same packet, delivered to the same identity with a
         // full bucket, is an ordinary first contact. So it was the budget that
@@ -5526,12 +5714,14 @@ mod tests {
             ),
         };
         // A cookie waives the reflection budget, not the CPU one: with the
-        // handshake bucket empty, even a proven msg1 is refused.
+        // handshake bucket and the reserve behind it empty, even a proven msg1
+        // is refused.
         let held = bob.handshake_budget;
         bob.handshake_budget = TokenBucket {
             tokens: 0,
             refilled_at: Instant::now(),
         };
+        bob.proven_handshake_budget = frozen_bucket(0);
         assert!(matches!(
             bob.process_incoming(&proven, alice_addr),
             IncomingResult::Rejected
@@ -5729,9 +5919,9 @@ mod tests {
         );
     }
 
-    /// An initiator never retransmits msg1, so once one is lost every later
-    /// frame for that peer queues behind a handshake that will not complete.
-    /// Abandoning it lets the next frame start a fresh one — but not a newer
+    /// An initiator resends msg1 only in the first seconds of a dial, so once
+    /// those are lost too every later frame for that peer queues behind a
+    /// handshake that will not complete. Abandoning it lets the next frame start a fresh one — but not a newer
     /// handshake than the one the caller actually waited on.
     #[test]
     fn a_stalled_handshake_can_be_abandoned_for_a_fresh_one() {
@@ -6111,6 +6301,190 @@ mod tests {
             !bob.sessions.contains_key(&slot),
             "our own traffic must not keep an unproven session alive forever"
         );
+    }
+
+    /// An [`established_pair`] whose responder has proven Alice's address, so
+    /// both ends hold a session they send on.
+    fn proven_pair() -> (EmberTransport, EmberTransport, SocketAddr, SocketAddr) {
+        let (mut alice, mut bob, alice_addr, bob_addr) = established_pair();
+        let frame = seal_ready(&mut alice, bob_addr, b"hello");
+        assert_eq!(bob.dispatch_incoming(&frame, alice_addr).app_payloads.len(), 2);
+        (alice, bob, alice_addr, bob_addr)
+    }
+
+    /// A peer that restarted drops what we send on the old session unread. Two
+    /// unanswered requests are enough to dial it again, and the dial works.
+    #[test]
+    fn two_unanswered_requests_redial_a_peer_that_restarted() {
+        let (mut alice, bob, alice_addr, bob_addr) = proven_pair();
+        let bob_pub = bob.local_noise_pub;
+        let mut restarted = EmberTransport::new(bob.local_noise_key, bob_pub);
+        let first = Instant::now() + Duration::from_millis(1);
+
+        alice.note_unanswered(&bob_addr, &bob_pub, first);
+        assert!(alice.has_live_session(&bob_addr, &bob_pub), "one may just be lost");
+        alice.note_unanswered(&bob_addr, &bob_pub, first + UNANSWERED_SPAN / 2);
+        assert!(alice.has_live_session(&bob_addr, &bob_pub), "and so may a burst");
+        alice.note_unanswered(&bob_addr, &bob_pub, first + UNANSWERED_SPAN);
+        assert!(!alice.has_live_session(&bob_addr, &bob_pub));
+
+        let before = alice.session_generation(&bob_addr, &bob_pub);
+        let init = match alice.prepare_outgoing(bob_addr, Some(&bob_pub), b"again") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected a fresh dial, got {}", variant_name(&other)),
+        };
+        let answer = restarted.dispatch_incoming(&init, alice_addr);
+        let _ = alice.dispatch_incoming(&answer.responses[0], bob_addr);
+        assert!(alice.has_live_session(&bob_addr, &bob_pub), "the new session is the one sent on");
+        assert_ne!(alice.session_generation(&bob_addr, &bob_pub), before);
+        let probed = alice.dispatch_incoming(&answer.responses[1], bob_addr);
+        assert_eq!(
+            restarted.dispatch_incoming(&probed.responses[0], alice_addr).app_payloads,
+            vec![b"again".to_vec()]
+        );
+    }
+
+    /// A peer that only lost our packets still sends on the session, so it is
+    /// still read, and its next frame has us send on it again.
+    #[test]
+    fn a_session_given_up_on_is_taken_back_when_the_peer_speaks() {
+        let (mut alice, mut bob, alice_addr, bob_addr) = proven_pair();
+        let (alice_pub, bob_pub) = (alice.local_noise_pub, bob.local_noise_pub);
+        // As if sent after the last frame from Bob and before his next.
+        let quiet_since = Instant::now().checked_sub(Duration::from_secs(10)).expect("uptime");
+        let slot = (bob_addr, bob_pub);
+        alice.sessions.get_mut(&slot).unwrap().last_inbound = quiet_since;
+        alice.note_unanswered(&bob_addr, &bob_pub, quiet_since + Duration::from_secs(1));
+        alice.note_unanswered(&bob_addr, &bob_pub, quiet_since + Duration::from_secs(3));
+        assert!(!alice.has_live_session(&bob_addr, &bob_pub));
+
+        let frame = match bob.prepare_outgoing(alice_addr, Some(&alice_pub), b"still here") {
+            OutgoingResult::Ready { packet } => packet,
+            other => panic!("expected Ready, got {}", variant_name(&other)),
+        };
+        assert_eq!(alice.dispatch_incoming(&frame, bob_addr).app_payloads, vec![b"still here".to_vec()]);
+        assert!(alice.has_live_session(&bob_addr, &bob_pub));
+        // A request sent before that frame is not held against the session.
+        alice.note_unanswered(&bob_addr, &bob_pub, quiet_since + Duration::from_secs(5));
+        assert!(alice.has_live_session(&bob_addr, &bob_pub));
+    }
+
+    /// A peer that restarted dials us as we dial it again, and our key is the
+    /// higher, so our messages wait for the session its handshake built. The one
+    /// we gave up on is still held then, and must not be taken for it: the peer
+    /// can no longer read that one.
+    #[test]
+    fn a_dial_crossing_from_a_restarted_peer_does_not_use_the_old_session() {
+        let (a, b) = (make_keypair(), make_keypair());
+        let ((low_priv, low_pub), (high_priv, high_pub)) = if a.1 < b.1 { (a, b) } else { (b, a) };
+        let low_addr: SocketAddr = "1.2.3.4:1000".parse().unwrap();
+        let high_addr: SocketAddr = "5.6.7.8:2000".parse().unwrap();
+        let mut low = EmberTransport::new(low_priv, low_pub);
+        let mut high = EmberTransport::new(high_priv, high_pub);
+        let init = match low.prepare_outgoing(high_addr, Some(&high_pub), b"hi") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        let answer = high.dispatch_incoming(&init, low_addr);
+        let _ = low.dispatch_incoming(&answer.responses[0], high_addr);
+        let frame = seal_ready(&mut low, high_addr, b"proof");
+        let _ = high.dispatch_incoming(&frame, low_addr);
+        assert!(high.has_live_session(&low_addr, &low_pub));
+
+        let first = Instant::now() + Duration::from_millis(1);
+        high.note_unanswered(&low_addr, &low_pub, first);
+        high.note_unanswered(&low_addr, &low_pub, first + UNANSWERED_SPAN);
+        let mut restarted = EmberTransport::new(low_priv, low_pub);
+        assert!(matches!(
+            high.prepare_outgoing(low_addr, Some(&low_pub), b"from high"),
+            OutgoingResult::HandshakeStarted { .. }
+        ));
+        let init = match restarted.prepare_outgoing(high_addr, Some(&high_pub), b"from low") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+
+        let answer = high.dispatch_incoming(&init, low_addr).responses;
+        assert_eq!(answer.len(), 2, "IK_RESP and the probe, and nothing on the old session");
+        let _ = restarted.dispatch_incoming(&answer[0], high_addr);
+        let pong = restarted.dispatch_incoming(&answer[1], high_addr).responses;
+        let proven = high.dispatch_incoming(&pong[0], low_addr);
+        assert_eq!(proven.app_payloads, vec![b"from low".to_vec()]);
+        let heard: Vec<Vec<u8>> = proven
+            .responses
+            .iter()
+            .flat_map(|packet| restarted.dispatch_incoming(packet, high_addr).app_payloads)
+            .collect();
+        assert_eq!(heard, vec![b"from high".to_vec()]);
+    }
+
+    /// The other side of that crossing: our key is the lower, so we refuse the
+    /// restarted peer's dial for our own. If ours then goes nowhere, its repeat
+    /// is answered, though the session we gave up on is still held.
+    #[test]
+    fn a_restarted_peers_repeat_is_answered_once_our_own_dial_failed() {
+        let (a, b) = (make_keypair(), make_keypair());
+        let ((low_priv, low_pub), (high_priv, high_pub)) = if a.1 < b.1 { (a, b) } else { (b, a) };
+        let low_addr: SocketAddr = "1.2.3.4:1000".parse().unwrap();
+        let high_addr: SocketAddr = "5.6.7.8:2000".parse().unwrap();
+        let mut low = EmberTransport::new(low_priv, low_pub);
+        let mut high = EmberTransport::new(high_priv, high_pub);
+        let init = match low.prepare_outgoing(high_addr, Some(&high_pub), b"hi") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        let answer = high.dispatch_incoming(&init, low_addr);
+        let _ = low.dispatch_incoming(&answer.responses[0], high_addr);
+        assert!(low.has_live_session(&high_addr, &high_pub));
+
+        let first = Instant::now() + Duration::from_millis(1);
+        low.note_unanswered(&high_addr, &high_pub, first);
+        low.note_unanswered(&high_addr, &high_pub, first + UNANSWERED_SPAN);
+        assert!(matches!(
+            low.prepare_outgoing(high_addr, Some(&high_pub), b"from low"),
+            OutgoingResult::HandshakeStarted { .. }
+        ));
+        let mut restarted = EmberTransport::new(high_priv, high_pub);
+        let init = match restarted.prepare_outgoing(low_addr, Some(&low_pub), b"from high") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        assert_eq!(low.dispatch_incoming(&init, high_addr).responses.len(), 1, "our own message 1 again");
+
+        low.pending.clear();
+        let answer = low.dispatch_incoming(&init, high_addr).responses;
+        assert_eq!(answer.len(), 2, "IK_RESP and the probe");
+        let _ = restarted.dispatch_incoming(&answer[0], low_addr);
+        assert!(restarted.has_live_session(&low_addr, &low_pub));
+    }
+
+    /// A captured message 1 replayed while the session is given up on must not
+    /// take its slot: the peer may still be sending on it.
+    #[test]
+    fn a_replayed_init_does_not_replace_a_session_given_up_on() {
+        let (alice_priv, alice_pub) = make_keypair();
+        let (bob_priv, bob_pub) = make_keypair();
+        let mut alice = EmberTransport::new(alice_priv, alice_pub);
+        let mut bob = EmberTransport::new(bob_priv, bob_pub);
+        let alice_addr: SocketAddr = "1.2.3.4:1000".parse().unwrap();
+        let bob_addr: SocketAddr = "5.6.7.8:2000".parse().unwrap();
+        let init = match alice.prepare_outgoing(bob_addr, Some(&bob_pub), b"hi") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        let answer = bob.dispatch_incoming(&init, alice_addr);
+        let _ = alice.dispatch_incoming(&answer.responses[0], bob_addr);
+        let frame = seal_ready(&mut alice, bob_addr, b"proof");
+        let _ = bob.dispatch_incoming(&frame, alice_addr);
+        let generation = bob.session_generation(&alice_addr, &alice_pub);
+        assert!(generation.is_some());
+
+        let first = Instant::now() + Duration::from_millis(1);
+        bob.note_unanswered(&alice_addr, &alice_pub, first);
+        bob.note_unanswered(&alice_addr, &alice_pub, first + UNANSWERED_SPAN);
+        bob.recent_handshakes.clear();
+        let _ = bob.dispatch_incoming(&init, alice_addr);
+        assert_eq!(bob.session_generation(&alice_addr, &alice_pub), generation);
     }
 
     /// The same rule has to hold for a session that *was* proven and then went
@@ -7026,6 +7400,60 @@ mod tests {
         assert_eq!(bob.handshake_budget.tokens, 5);
         assert!(bob.recent_handshakes.is_empty());
         assert!(bob.prefix_budgets.is_empty());
+    }
+
+    /// An IK flood that has emptied the shared budget, and the peer's own
+    /// prefix share with it, does not shut out a peer that proves its address:
+    /// it is asked for a cookie, and echoing one is served from the reserve.
+    /// An IK initiation proves nothing, so the reserve stays shut to it.
+    #[test]
+    fn a_proven_source_is_served_from_the_reserve_during_an_ik_flood() {
+        let (alice_priv, alice_pub) = make_keypair();
+        let (bob_priv, bob_pub) = make_keypair();
+        let mut alice = EmberTransport::new(alice_priv, alice_pub);
+        let mut bob = EmberTransport::new(bob_priv, bob_pub);
+        let alice_addr: SocketAddr = "1.2.3.4:1000".parse().unwrap();
+        let bob_addr: SocketAddr = "5.6.7.8:2000".parse().unwrap();
+
+        bob.handshake_budget = frozen_bucket(0);
+        bob.proven_handshake_budget = frozen_bucket(2);
+        let prefix = handshake_prefix(alice_addr.ip());
+        bob.prefix_budgets.insert(prefix, frozen_bucket(0));
+        bob.prefix_budget_order.push_back(prefix);
+
+        let (ik_priv, ik_pub) = make_keypair();
+        let mut ik_peer = EmberTransport::new(ik_priv, ik_pub);
+        let init = match ik_peer.prepare_outgoing(bob_addr, Some(&bob_pub), b"flood") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        assert!(matches!(
+            bob.process_incoming(&init, "9.9.9.9:1000".parse().unwrap()),
+            IncomingResult::Rejected
+        ));
+        assert_eq!(bob.proven_handshake_budget.tokens, 2, "an IK initiation cannot reach the reserve");
+
+        let msg1 = match alice.prepare_outgoing(bob_addr, None, b"hi") {
+            OutgoingResult::HandshakeStarted { packet } => packet,
+            other => panic!("expected HandshakeStarted, got {}", variant_name(&other)),
+        };
+        // The msg2 budget is full, so only the empty handshake budget asks.
+        let cookie = match bob.process_incoming(&msg1, alice_addr) {
+            IncomingResult::HandshakeResponse { packets, .. } => packets,
+            other => panic!("expected a cookie, got {}", incoming_variant_name(&other)),
+        };
+        assert_eq!(cookie[0][2], PKT_XX_COOKIE);
+        assert!(bob.recent_handshake_order.is_empty() && bob.pending.is_empty());
+
+        let proven = match alice.process_incoming(&cookie[0], bob_addr) {
+            IncomingResult::HandshakeResponse { packets, .. } => packets,
+            other => panic!("expected the proven msg1, got {}", incoming_variant_name(&other)),
+        };
+        match bob.process_incoming(&proven[0], alice_addr) {
+            IncomingResult::HandshakeResponse { packets, .. } => assert_eq!(packets[0][2], PKT_XX_MSG2),
+            other => panic!("expected msg2, got {}", incoming_variant_name(&other)),
+        }
+        assert_eq!(bob.proven_handshake_budget.tokens, 1);
     }
 
     #[test]

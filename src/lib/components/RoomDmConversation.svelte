@@ -76,12 +76,10 @@
    *  switch, Escape or pop-out does not lose it. */
   let draft = $state(getDraft(tabKey));
   let sending = $state(false);
-  /** The draft a send in flight took; not kept as the draft meanwhile. */
-  let sendingDraft: string | null = null;
   let mounted = true;
 
   function saveDraft() {
-    setDraft(tabKey, draft === sendingDraft ? '' : draft);
+    setDraft(tabKey, draft);
   }
   let answering = $state(false);
   let listEl: HTMLDivElement | undefined = $state();
@@ -429,24 +427,29 @@
     const text = raw.trim();
     if (!text || tooLong || sending || blocked) return;
     sending = true;
-    sendingDraft = raw;
+    // Emptied now, so what is typed while it is on its way is a new message
+    // rather than added to the one already sent.
+    draft = '';
     clearDraft(tabKey);
+    let sent: RoomDmMessage;
     try {
-      const sent = await sendRoomDm(who, text);
-      shownLive += 1;
-      messages = merged(messages, [sent]);
-      // Not what was typed since pressing Send.
-      if (draft === raw) draft = '';
-      void refreshDmThreads();
-      await scrollToEnd(true);
+      sent = await sendRoomDm(who, text);
     } catch (e) {
-      // Closed meanwhile: keep it as the draft for when it is opened again.
-      if (!mounted && !getDraft(tabKey)) setDraft(tabKey, raw);
+      // Not sent: back ahead of what was typed since. Closed meanwhile, it is
+      // kept as the draft for when the conversation is opened again.
+      const since = mounted ? draft : getDraft(tabKey);
+      const restored = since ? `${raw}\n${since}` : raw;
+      if (mounted) draft = restored;
+      else setDraft(tabKey, restored);
       toastError(translateError(e, m.error_operation_failed()));
+      return;
     } finally {
       sending = false;
-      sendingDraft = null;
     }
+    shownLive += 1;
+    messages = merged(messages, [sent]);
+    void refreshDmThreads();
+    await scrollToEnd(true);
   }
 
   /** Behind an Undo, as from the Channels banner: what they wrote goes with
@@ -471,13 +474,25 @@
     }
   }
 
+  /** Whether nothing we wrote has reached them and they have said nothing: only
+   *  a member we already talk with collects from the mailbox, so a first
+   *  message needs them online. */
+  let firstContact = $derived(
+    !hasOlder
+      && thread?.peer_state !== 'accepted'
+      && !messages.some((row) => row.direction !== 'out' || row.status === 'delivered'),
+  );
+  function failedText(): string {
+    return firstContact ? m.channels_dm_status_failed_first() : m.channels_dm_status_failed();
+  }
+
   /** Said aloud when one of ours fails; cleared first so a second failure in
    *  a row is announced again. */
   let failedAnnouncement = $state('');
   async function announceFailed() {
     failedAnnouncement = '';
     await tick();
-    failedAnnouncement = m.channels_dm_status_failed();
+    failedAnnouncement = failedText();
   }
 
   async function retry(row: RoomDmMessage) {
@@ -510,7 +525,7 @@
     if (row.status === 'sending' && row.mailboxed) return m.channels_dm_status_mailbox();
     if (row.status === 'sending') return m.channels_dm_status_sending();
     if (row.status === 'delivered') return m.channels_dm_status_delivered();
-    if (row.status === 'failed') return m.channels_dm_status_failed();
+    if (row.status === 'failed') return failedText();
     return '';
   }
 </script>

@@ -90,7 +90,7 @@
   } from '$lib/api/backup';
   import { checkBackupPassphrase } from '$lib/backupPassphrase';
   import { settingsTextMatcher } from '$lib/settingsFilter';
-  import { collectBackupPrefs } from '$lib/backupPrefs';
+  import { collectBackupPrefs, SEARCH_HISTORY_STORAGE_KEY } from '$lib/backupPrefs';
   import { lastBackupAt, noteBackupMade } from '$lib/backupReminder';
   import { CHAT_DISAPPEAR_CHOICES, disappearLabel } from '$lib/chatDisappear';
   import { AUTO_AWAY_CHOICES } from '$lib/friendSettings';
@@ -842,6 +842,17 @@
     }
   }
 
+  let recentSearchesClearOpen = $state(false);
+  let recentSearchesCleared = $state(false);
+
+  /** The search box's own Clear all, for whoever looks for it here. That page
+   *  is not open, and reads the list afresh when it is. */
+  function clearRecentSearches() {
+    try { localStorage.removeItem(SEARCH_HISTORY_STORAGE_KEY); } catch { return; }
+    recentSearchesCleared = true;
+    trackedTimeout(() => { recentSearchesCleared = false; }, 3000);
+  }
+
   let historyClearDialogTitle = $derived(
     pendingHistoryClear === 'all' ? m.settings_history_clear_all_dialog_title()
       : pendingHistoryClear === 'completed' ? m.settings_history_clear_completed_dialog_title()
@@ -1367,6 +1378,9 @@
    * not trip the leave prompt.
    */
   function selectSection(id: SettingsSection) {
+    // Asked for by name, so clearing the filter must not go back to the
+    // section of whatever was focused, such as the link just clicked.
+    filterFocusField = null;
     activeSection = id;
     settingsFilter = '';
     if (typeof window === 'undefined') return;
@@ -1714,7 +1728,7 @@
     // USS needs a non-zero upload cap, so applying Unlimited turns it off.
     if (s.max_upload_speed === 0) s.uss_enabled = false;
     s.max_download_speed = cn(s.max_download_speed, MAX_CONFIGURED_SPEED_BPS, 0);
-    s.max_concurrent_downloads = ci(s.max_concurrent_downloads, 1, 50, 10);
+    s.max_concurrent_downloads = ci(s.max_concurrent_downloads, 1, 500, 50);
     // 0 is Auto, not an empty box — `numericFields` above rejects those.
     if (s.max_concurrent_uploads !== 0) s.max_concurrent_uploads = ci(s.max_concurrent_uploads, 1, 50, 5);
     s.max_sources_per_file = ci(s.max_sources_per_file, 50, 2000, 400);
@@ -2438,8 +2452,9 @@
       // Null is a dismissed picker, which is not a failure and not worth a
       // message.
       if (imported === null) return;
+      const before = new Set(settings?.web_services.map((s) => s.url));
       const outcomes = imported.map((service) => addWebServiceEntry(service.name, service.url));
-      const added = outcomes.filter((o) => o === 'added').length;
+      let added = outcomes.filter((o) => o === 'added').length;
       const full = outcomes.includes('full') ? m.webservices_full({ max: MAX_WEB_SERVICES }) : null;
       if (added === 0) {
         webServiceMessage = {
@@ -2449,6 +2464,15 @@
             (outcomes.includes('duplicate') ? m.webservices_import_duplicate() : m.webservices_import_none()),
         };
       } else {
+        // Saved before it is called imported: the save can fail, or the user
+        // turn the services down when asked, and then they are gone again.
+        webServiceMessage = null;
+        const fields = ['web_services'] as const;
+        await enqueueSave(async () =>
+          fieldsDirty(fields) ? saveFields(fields, { revertOnFailure: true }) : true,
+        );
+        added = settings?.web_services.filter((s) => !before.has(s.url)).length ?? 0;
+        if (added === 0) return;
         const addedText = plural(added, {
           one: () => m.webservices_imported_one({ count: added }),
           oneShowsCount: true,
@@ -2612,8 +2636,9 @@
     antileechSaving = true;
     antileechMessage = null;
     antileechCompileErrors = [];
+    const submitted = antileechDraft;
     try {
-      const patterns = antileechDraft
+      const patterns = submitted
         .split(/\r?\n/)
         .map((line) => line.trim())
         // Backend ignores blanks + #-comments too, but stripping them
@@ -2621,7 +2646,8 @@
         .filter((line) => line.length > 0 && !line.startsWith('#'));
       const result = await setAntileechPatterns(patterns);
       antileechSnapshot = result.snapshot;
-      antileechDraft = result.snapshot.patterns.join('\n');
+      // Text typed while this was saving stays, still unsaved.
+      if (antileechDraft === submitted) antileechDraft = result.snapshot.patterns.join('\n');
       antileechCompileErrors = result.compile_errors;
       if (result.compile_errors.length > 0) {
         const savedCount = result.snapshot.pattern_count;
@@ -2675,10 +2701,17 @@
         } catch { /* malformed baseline; leave as-is */ }
       }
       // Also refresh the snapshot so the on-disk badge stays in sync.
+      // Its own failure says nothing about the switch, which is already on
+      // (or off) and saved.
       if (antileechLoaded) {
-        const snap = await getAntileechPatterns();
-        if (unmounted || gen !== antileechToggleGen) return;
-        antileechSnapshot = snap;
+        try {
+          const snap = await getAntileechPatterns();
+          if (unmounted || gen !== antileechToggleGen) return;
+          antileechSnapshot = snap;
+        } catch (e: unknown) {
+          console.warn('Settings: could not refresh the anti-leech list', e);
+          if (unmounted || gen !== antileechToggleGen) return;
+        }
       }
       // Confirmed like every other switch. Worth it for a control that turns
       // protection off in one click.
@@ -3761,7 +3794,7 @@
               </div>
               <div class="field">
                 <span class="field-label">{m.server_settings_shared_folders()}</span>
-                {#each overview.shared_folders as folder (folder)}
+                {#each overview.shared_folders as folder, i (i)}
                   <span class="hint server-path">{folder}</span>
                 {:else}
                   <span class="hint">{m.server_settings_none()}</span>
@@ -3769,7 +3802,7 @@
               </div>
               <div class="field">
                 <span class="field-label">{m.server_settings_browse_under()}</span>
-                {#each overview.browse_under as folder (folder)}
+                {#each overview.browse_under as folder, i (i)}
                   <span class="hint server-path">{folder}</span>
                 {:else}
                   <span class="hint">{m.server_settings_browse_under_none()}</span>
@@ -3918,6 +3951,18 @@
                 </div>
               {/each}
             </div>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="download-undo-label" for="download-undo-switch">{m.settings_download_undo()}</label>
+                <span class="hint" id="download-undo-hint">{m.settings_download_undo_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="download-undo-switch"
+                bind:checked={settings.offer_download_undo}
+                ariaLabelledby="download-undo-label"
+                ariaDescribedby="download-undo-hint"
+              />
+            </div>
             {#if hiddenNotices.length > 0}
               <div class="muted-notices">
                 <p class="hint" id="muted-notices-hint">
@@ -4006,7 +4051,7 @@
               <div class="field half">
                 <label for="max-concurrent">{m.settings_max_downloads()}</label>
                 <div class="apply-input">
-                  <input id="max-concurrent" type="number" min="1" max="50" bind:value={settings.max_concurrent_downloads} onkeydown={(e) => applyOnEnter(e, ['max_concurrent_downloads'])} />
+                  <input id="max-concurrent" type="number" min="1" max="500" bind:value={settings.max_concurrent_downloads} onkeydown={(e) => applyOnEnter(e, ['max_concurrent_downloads'])} />
                   {@render applyButton(['max_concurrent_downloads'], m.settings_max_downloads())}
                 </div>
                 <!-- The only two numeric inputs on the page that had no hint,
@@ -4438,6 +4483,22 @@
           </div>
 
           <div class="settings-group">
+            <h4 class="subsection-title">{m.settings_group_behavior()}</h4>
+            <div class="field toggle-row">
+              <div class="toggle-info">
+                <label class="toggle-title" id="confirm-close-search-tab-label" for="confirm-close-search-tab-switch">{m.settings_confirm_close_search_tab()}</label>
+                <span class="hint" id="confirm-close-search-tab-hint">{m.settings_confirm_close_search_tab_hint()}</span>
+              </div>
+              <ToggleSwitch
+                id="confirm-close-search-tab-switch"
+                bind:checked={settings.confirm_close_search_tab}
+                ariaLabelledby="confirm-close-search-tab-label"
+                ariaDescribedby="confirm-close-search-tab-hint"
+              />
+            </div>
+          </div>
+
+          <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_history()}</h4>
             <div class="field toggle-row">
               <div class="toggle-info">
@@ -4450,6 +4511,14 @@
                 ariaLabelledby="save-search-history-label"
                 ariaDescribedby="save-search-history-hint"
               />
+            </div>
+            <div class="field">
+              <div class="action-row">
+                <button type="button" class="action-btn danger" onclick={() => (recentSearchesClearOpen = true)}>{m.settings_clear_recent_searches()}</button>
+              </div>
+              {#if recentSearchesCleared}
+                <span class="hint" role="status">{m.settings_recent_searches_cleared()}</span>
+              {/if}
             </div>
           </div>
 
@@ -5017,21 +5086,24 @@
         <div class="card-body">
           <div class="settings-group" id="connection-check">
             <h4 class="subsection-title">{m.doctor_title()}</h4>
-            <ConnectionDoctor
-              onMovePorts={() => {
-                const field = document.getElementById('tcp-port') as HTMLInputElement | null;
-                field?.scrollIntoView({ block: 'center' });
-                field?.focus();
-                field?.select();
-              }}
-              onEnableUpnp={() => {
-                if (!settings) return false;
-                settings.upnp_enabled = true;
-                return enqueueSave(() => saveFields(['upnp_enabled'], { revertOnFailure: true }));
-              }}
-              upnpPendingRestart={settings.upnp_enabled && restartPending('upnp_enabled')}
-              onRestart={performRestart}
-            />
+            <!-- A field, or the filter takes the group for an empty one. -->
+            <div class="field">
+              <ConnectionDoctor
+                onMovePorts={() => {
+                  const field = document.getElementById('tcp-port') as HTMLInputElement | null;
+                  field?.scrollIntoView({ block: 'center' });
+                  field?.focus();
+                  field?.select();
+                }}
+                onEnableUpnp={() => {
+                  if (!settings) return false;
+                  settings.upnp_enabled = true;
+                  return enqueueSave(() => saveFields(['upnp_enabled'], { revertOnFailure: true }));
+                }}
+                upnpPendingRestart={settings.upnp_enabled && restartPending('upnp_enabled')}
+                onRestart={performRestart}
+              />
+            </div>
           </div>
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_ports()}</h4>
@@ -5451,7 +5523,9 @@
                 ariaDescribedby="read-receipts-hint"
               />
             </div>
-            <div class="field toggle-row nested" class:is-disabled={!friendChatOn}>
+            <!-- Not tied to friend chat: private messages with channel members
+                 go by it too. -->
+            <div class="field toggle-row nested">
               <div class="toggle-info">
                 <label class="toggle-title" id="chat-mailbox-label" for="chat-mailbox-switch">{m.settings_chat_mailbox_label()}</label>
                 <span class="hint" id="chat-mailbox-hint">{m.settings_chat_mailbox_hint()}</span>
@@ -5459,7 +5533,6 @@
               <ToggleSwitch
                 id="chat-mailbox-switch"
                 bind:checked={settings.chat_mailbox_enabled}
-                disabled={!friendChatOn}
                 ariaLabelledby="chat-mailbox-label"
                 ariaDescribedby="chat-mailbox-hint"
               />
@@ -6463,6 +6536,15 @@
   confirmLabel={m.settings_history_clear_confirm()}
   danger={true}
   onconfirm={confirmClearHistory}
+/>
+
+<ConfirmDialog
+  bind:open={recentSearchesClearOpen}
+  title={m.search_bar_clear_recent_dialog_title()}
+  message={m.search_bar_clear_recent_dialog_message()}
+  confirmLabel={m.settings_history_clear_confirm()}
+  danger={true}
+  onconfirm={clearRecentSearches}
 />
 
 <SpamDataDialog bind:open={spamDataOpen} onchange={() => void refreshSpamStats()} />

@@ -25,10 +25,14 @@
     MAX_SEARCH_TABS,
     activeSearchTabId,
     appendSearchResults,
+    armSearchCompletionFallback,
     clearPendingSearchResults,
+    clearSearchTimeoutForRequest,
     closeSearchTab,
     flushPendingSearchResults,
+    forgetSettledRequest,
     newSearchNonce,
+    oneResultPerHash,
     openSearchTab,
     patchSearchTabByRequestId,
     patchSpamFlagByHash,
@@ -37,11 +41,14 @@
     continuedSearchRequests,
     stoppingSearchRequests,
     SEARCH_PREFS_KEY,
+    searchInvokeSettled,
     searchPageView,
     searchRowPatchEpoch,
     searchTabs,
+    searchTimeouts,
     setActiveSearchTab,
     spamFilterEpoch,
+    stripDisplayControls,
     type RelatedSearchInfo,
     type SearchTab,
   } from '$lib/stores/search';
@@ -66,6 +73,8 @@
   import { EMBER_DIAG_FAILURE_THRESHOLD, EMBER_JOIN_TIMEOUT_MS } from '$lib/emberJoin';
   import { setToastMessage, toastsFor } from '$lib/stores/toast';
   const { addActionToast, addToast } = toastsFor('search');
+  /** For what a download started from here says, which is Transfers' too. */
+  const { addToast: addDownloadToast } = toastsFor('search', 'downloads');
   import { inertBackground, menuKeydown, swallowKeyboardContextMenu, trapTabKey } from '$lib/a11y';
   import { ctxMenuPosition, ctxSubmenuPlacement } from '$lib/actions/ctxMenu';
   import { hoverSubmenus } from '$lib/hoverSubmenus';
@@ -94,12 +103,6 @@
   } from '$lib/i18n';
   import { plural } from '$lib/plural';
   import { isShortcutLetter } from '$lib/shortcutKey';
-
-  const searchTimeouts = new Map<number, ReturnType<typeof setTimeout>>();
-  /** Request ids whose invoke has settled (success or error). Prevents a late
-   * getSettings() from re-arming the cancel watchdog after completion grace
-   * is already in `searchTimeouts`. */
-  const searchInvokeSettled = new Set<number>();
 
   let searchMethod = $state<SearchMethod>('global');
   /** The method last picked in the dropdown. Selecting a tab shows its own
@@ -606,6 +609,7 @@
   type ConfirmAction =
     | { kind: 'clear-results'; tabId: string }
     | { kind: 'close-tab'; tab: SearchTab }
+    | { kind: 'close-all-tabs'; ids: string[] }
     | { kind: 'copy-all-links'; results: SearchResult[] };
   // Raw: only ever replaced, and a copy-all holds thousands of rows.
   let pendingConfirm: ConfirmAction | null = $state.raw(null);
@@ -796,20 +800,14 @@
     return net.length === 0;
   }
 
-  // Mirrors the backend `is_invisible_or_bidi_control` set plus C0/C1 controls:
-  // `<bdi dir="auto">` isolates direction but does not neutralize an embedded RLO.
-  const DISPLAY_NAME_STRIP_RE =
-    /[\u0000-\u001F\u007F-\u009F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2028\u2029\u2060-\u2064\u2066-\u2069\uFE00-\uFE0F\uFEFF\u{E0100}-\u{E01EF}]/gu;
-
   function displayName(result: SearchResult): string {
-    const clean = (result.clean_name ?? '').replace(DISPLAY_NAME_STRIP_RE, '').trim();
-    return clean || (result.file.name ?? '').replace(DISPLAY_NAME_STRIP_RE, '');
+    return stripDisplayControls(result.clean_name).trim() || stripDisplayControls(result.file.name);
   }
 
   function resultTypeKey(result: SearchResult) {
     return fileTypeKey(result.file.extension || extensionFromPath(result.file.name ?? ''));
   }
-  let selectedOriginalName = $derived((selectedResult?.file.name ?? '').replace(DISPLAY_NAME_STRIP_RE, ''));
+  let selectedOriginalName = $derived(stripDisplayControls(selectedResult?.file.name));
 
   /**
    * What the Sources number on a row actually counted.
@@ -2570,54 +2568,7 @@
     });
   });
 
-  function clearSearchTimeoutForRequest(requestId: number) {
-    const t = searchTimeouts.get(requestId);
-    if (t) {
-      clearTimeout(t);
-      searchTimeouts.delete(requestId);
-    }
-  }
-
-  /** Drop a request's settled flag once nothing can re-arm a timer for it.
-   *  Both the cancel watchdog and the completion fallback live in
-   *  `searchTimeouts`, so an id with no entry left there has neither, and
-   *  `getSettings`'s own `searchTimeouts.has` guard already covers it.
-   *  Without this the set gained an entry per search for the page's life. */
-  function forgetSettledRequest(requestId: number) {
-    if (!searchTimeouts.has(requestId)) searchInvokeSettled.delete(requestId);
-  }
-
-  // Grace period after the backend confirms a search finished (the
-  // `search_files` invoke resolved) during which we still expect the
-  // `search-complete` event to flip `isSearching` off. If that event is
-  // ever dropped on the IPC bridge the spinner would spin forever, so this
-  // fallback clears it — but only when no retry phase is still running
-  // (the retry path owns the spinner until its own completion).
-  // Kad-only: short grace (oneshot ≈ search end). Global/server: TCP/UDP can
-  // still stream for ~90s+ after the invoke returns.
-  const SEARCH_COMPLETE_GRACE_KAD_MS = 5000;
-  // UDP global can run queue+90s (~590s). Re-arming this timer on late
-  // results/progress (below) covers a busy stream; the 10min ceiling covers
-  // a sparse tail if search-complete is dropped.
-  const SEARCH_COMPLETE_GRACE_ED2K_MS = 600_000;
-
-  function armSearchCompletionFallback(requestId: number, method: SearchMethod) {
-    clearSearchTimeoutForRequest(requestId);
-    const graceMs =
-      method === 'kad' ? SEARCH_COMPLETE_GRACE_KAD_MS : SEARCH_COMPLETE_GRACE_ED2K_MS;
-    searchTimeouts.set(
-      requestId,
-      setTimeout(() => {
-        searchTimeouts.delete(requestId);
-        forgetSettledRequest(requestId);
-        patchSearchTabByRequestId(requestId, (tab) => {
-          if (!tab.isSearching) return tab;
-          return { ...tab, isSearching: false, progress: null };
-        });
-      }, graceMs),
-    );
-  }
-
+  // Late results and progress push the completion fallback back.
   $effect(() => {
     for (const tab of $searchTabs) {
       if (!tab.isSearching) continue;
@@ -2841,9 +2792,10 @@
 
   function requestCloseSearchTab(tab: SearchTab) {
     // Only confirm when closing would lose work: an in-flight search or
-    // accumulated results. A closed, empty tab is always one click to drop.
+    // accumulated results. A closed, empty tab is always one click to drop,
+    // and so is any tab for someone who turned the question off.
     const hasResults = tab.results.length > 0;
-    if (!tab.isSearching && !hasResults) {
+    if ((!tab.isSearching && !hasResults) || get(appSettings)?.confirm_close_search_tab === false) {
       performCloseSearchTab(tab);
       return;
     }
@@ -2859,6 +2811,33 @@
           other: () => m.search_confirm_close_message_other({ preview, count: formatNumber(tab.results.length) }),
         });
     confirmOpen = true;
+  }
+
+  /** Asks once for all of them, whatever `confirm_close_search_tab` says: one
+   *  click here can lose every search there is. */
+  function requestCloseAllSearchTabs() {
+    const tabs = get(searchTabs);
+    const ids = tabs.map((t) => t.id);
+    if (!tabs.some((t) => t.isSearching || t.results.length > 0)) {
+      performCloseAllSearchTabs(ids);
+      return;
+    }
+    pendingConfirm = { kind: 'close-all-tabs', ids };
+    confirmKind = 'close-all-tabs';
+    confirmTitle = m.search_confirm_close_all_title();
+    confirmMessage = m.search_confirm_close_all_message({ count: formatNumber(ids.length) });
+    confirmOpen = true;
+  }
+
+  /** The tabs that were asked about: one opened since stays. The one on screen
+   *  goes last, so the page is not switched through each of the others. */
+  function performCloseAllSearchTabs(ids: string[]) {
+    const active = get(activeSearchTabId);
+    const closing = get(searchTabs).filter((t) => ids.includes(t.id));
+    for (const tab of [...closing.filter((t) => t.id !== active), ...closing.filter((t) => t.id === active)]) {
+      performCloseSearchTab(tab);
+    }
+    refocusIfLost(() => document.querySelector<HTMLElement>('.search-area .search-bar input'));
   }
 
   function performCloseSearchTab(tab: SearchTab) {
@@ -3084,7 +3063,7 @@
     for (const closed of evicted) {
       addToast('info', m.search_tab_evicted({ label: searchTabLabel(closed), max: formatNumber(MAX_SEARCH_TABS) }));
     }
-    selectedResultKey = null;
+    closeFileDetails();
     notes = [];
     clearChecked();
     closeContextMenu();
@@ -3773,7 +3752,7 @@
     // it's an extra IPC round-trip and toast the disabled button exists
     // specifically to prevent.
     if (getBlockingDownloadTransfer(result)) {
-      addToast('info', m.search_action_already_downloading_title());
+      addDownloadToast('info', m.search_action_already_downloading_title());
       return;
     }
 
@@ -3783,7 +3762,7 @@
 
     // Before the hash, which a library file still being hashed has not got.
     if (isInLibraryOnly(result)) {
-      addToast('info', m.search_already_in_library());
+      addDownloadToast('info', m.search_already_in_library());
       return;
     }
 
@@ -3834,11 +3813,11 @@
       if (res.already_queued) {
         // Not given the category: the user already has this download, a
         // feed's perhaps, and it has a category of its own.
-        addToast('success', alreadyQueuedText(res));
+        addDownloadToast('success', alreadyQueuedText(res));
       } else if (category && (await setStartedCategory([res.transfer_id], category))) {
-        addToast('success', m.search_download_queued_in_category({ category: downloadCategoryLabel(category) }));
+        addDownloadToast('success', m.search_download_queued_in_category({ category: downloadCategoryLabel(category) }));
       } else {
-        addToast('success', m.search_download_queued());
+        addDownloadToast('success', m.search_download_queued());
       }
       openTransfersAfterDownload(res.already_queued ? 0 : 1);
     } catch (e: unknown) {
@@ -4009,7 +3988,7 @@
     const markedQuery = currentSearchQuery();
     // Close the menu first so the dismiss paints before filter/sort work.
     // Persist in the background; waiting on IPC (incl. disk) used to freeze the UI.
-    contextMenu = null;
+    closeContextMenu();
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
     // The rows the re-score below may hide, to say so in the toast.
     const cleanBefore = new Set(
@@ -4129,7 +4108,7 @@
     const targets = filteredResults.filter((r) => checkedKeys.has(resultKey(r)) && !spamMarkBlockedReason(r));
     const byHash = new Map<string, SearchResult>();
     for (const r of targets) if (!byHash.has(r.file.hash)) byHash.set(r.file.hash, r);
-    contextMenu = null;
+    closeContextMenu();
     if (byHash.size === 0) {
       addToast('warning', m.search_spam_requires_hash());
       return;
@@ -4282,7 +4261,7 @@
     const hash = result.file.hash;
     if (!hash || spamMarkBlockedReason(result)) return;
     const gen = nextSpamToggleGen(hash);
-    contextMenu = null;
+    closeContextMenu();
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
     const undoPatch = patchSpamFlagByHash(hash, false, 0, [m.search_spam_reason_manual_not_spam()]);
     clearSpamExplainForResult(result);
@@ -4437,6 +4416,8 @@
       performClearResults(action.tabId);
     } else if (action.kind === 'close-tab') {
       performCloseSearchTab(action.tab);
+    } else if (action.kind === 'close-all-tabs') {
+      performCloseAllSearchTabs(action.ids);
     } else if (action.kind === 'copy-all-links') {
       void copyLinksFor(action.results, 'all');
     }
@@ -4716,14 +4697,7 @@
    *  a size variant gives way to its file's own row: its link would pair the
    *  hash with a size the file does not have. */
   function linkableResults(results: SearchResult[]): SearchResult[] {
-    const byHash = new Map<string, SearchResult>();
-    for (const r of results) {
-      const h = r.file.hash?.trim();
-      if (!h) continue;
-      const have = byHash.get(h);
-      if (!have || (have.size_variant && !r.size_variant)) byHash.set(h, r);
-    }
-    return [...byHash.values()];
+    return oneResultPerHash(results.filter((r) => !!r.file.hash?.trim()));
   }
 
   async function copyHash(hash: string) {
@@ -4819,7 +4793,10 @@
     bulkDownloadMessage = '';
     bulkMessageToken += 1;
     bulkDownloadHasFailures = false;
-    const toDownload = filteredResults.filter((r) => checkedKeys.has(resultKey(r)));
+    const ticked = filteredResults.filter((r) => checkedKeys.has(resultKey(r)));
+    // One download per file: ticked beside the file's own row, a size variant
+    // could be the one that started, with a size the file does not have.
+    const toDownload = oneResultPerHash(ticked);
 
     let queued = 0;
     let failed = 0;
@@ -4904,8 +4881,9 @@
       bulkDownloadPending = false;
       // Queued, queued already or in the library: done with, so unticked.
       // What failed stays ticked, ready for another go. A row ticked while
-      // the batch ran was not part of it and keeps its tick.
-      const handled = new Set(toDownload.map(resultKey).filter((k) => !failedKeys.has(k)));
+      // the batch ran was not part of it and keeps its tick. A variant left out
+      // above is unticked too, so another go is at the file's own row.
+      const handled = new Set(ticked.map(resultKey).filter((k) => !failedKeys.has(k)));
       if (handled.size > 0) {
         checkedKeys = new Set([...checkedKeys].filter((k) => !handled.has(k)));
         if (destroyed) {
@@ -4937,7 +4915,7 @@
     if (queued > 0 && failed === 0) {
       const count = formatNumber(queued);
       const local = formatNumber(skippedLocal);
-      addToast('success', skippedLocal > 0
+      addDownloadToast('success', skippedLocal > 0
         ? plural(queued, {
             one: () => m.search_bulk_queued_with_local_one({ local, count }),
             oneShowsCount: true,
@@ -4949,7 +4927,7 @@
             other: () => m.search_bulk_queued_other({ count }),
           }));
     } else if (queued === 0 && alreadyQueued > 0 && failed === 0) {
-      addToast('info', m.search_already_in_queue());
+      addDownloadToast('info', m.search_already_in_queue());
     } else if (failed > 0) {
       const shown = failures.slice(0, 3);
       if (failures.length > shown.length) {
@@ -4970,7 +4948,7 @@
             other: () => m.search_bulk_failed_summary_other({ failed: failedText, details }),
           }));
     } else if (skippedLocal > 0) {
-      addToast('info', m.search_bulk_already_in_library({ count: formatNumber(skippedLocal) }));
+      addDownloadToast('info', m.search_bulk_already_in_library({ count: formatNumber(skippedLocal) }));
     }
     // Not with failures: the rows still ticked here are the ones to retry.
     if (failed === 0) openTransfersAfterDownload(queued);
@@ -5080,7 +5058,7 @@
         e.stopPropagation();
       }
     } else if (selectedResultKey) {
-      selectedResultKey = null;
+      closeFileDetails();
       e.preventDefault();
       e.stopPropagation();
     }
@@ -5328,6 +5306,9 @@
         </div>
       </div>
     {/each}
+    {#if $searchTabs.length > 1}
+      <button type="button" class="search-tabs-close-all" onclick={requestCloseAllSearchTabs}>{m.search_close_all_tabs()}</button>
+    {/if}
   </div>
 {/if}
 
@@ -6031,16 +6012,20 @@
               <td class="col-bitrate">{result.media?.bitrate ? m.search_bitrate_value({ kbps: formatNumber(result.media.bitrate) }) : '\u2014'}</td>
             {/if}
             {#if columnVis.codec}
-              <td class="col-codec" title={result.media?.codec || ''}>{result.media?.codec || '\u2014'}</td>
+              {@const codec = stripDisplayControls(result.media?.codec)}
+              <td class="col-codec" title={codec}><bdi dir="auto">{codec || '\u2014'}</bdi></td>
             {/if}
             {#if columnVis.artist}
-              <td class="col-artist" title={result.media?.artist || ''}>{result.media?.artist || '\u2014'}</td>
+              {@const artist = stripDisplayControls(result.media?.artist)}
+              <td class="col-artist" title={artist}><bdi dir="auto">{artist || '\u2014'}</bdi></td>
             {/if}
             {#if columnVis.album}
-              <td class="col-album" title={result.media?.album || ''}>{result.media?.album || '\u2014'}</td>
+              {@const album = stripDisplayControls(result.media?.album)}
+              <td class="col-album" title={album}><bdi dir="auto">{album || '\u2014'}</bdi></td>
             {/if}
             {#if columnVis.title}
-              <td class="col-title" title={result.media?.title || ''}>{result.media?.title || '\u2014'}</td>
+              {@const title = stripDisplayControls(result.media?.title)}
+              <td class="col-title" {title}><bdi dir="auto">{title || '\u2014'}</bdi></td>
             {/if}
             <td class="col-history">
               {#if isInLibraryOnly(result)}
@@ -6430,19 +6415,19 @@
               {/if}
               {#if selectedResult.media.codec}
                 <dt>{m.search_detail_codec()}</dt>
-                <dd><bdi dir="auto">{selectedResult.media.codec}</bdi></dd>
+                <dd><bdi dir="auto">{stripDisplayControls(selectedResult.media.codec)}</bdi></dd>
               {/if}
               {#if selectedResult.media.artist}
                 <dt>{m.search_detail_artist()}</dt>
-                <dd><bdi dir="auto">{selectedResult.media.artist}</bdi></dd>
+                <dd><bdi dir="auto">{stripDisplayControls(selectedResult.media.artist)}</bdi></dd>
               {/if}
               {#if selectedResult.media.album}
                 <dt>{m.search_detail_album()}</dt>
-                <dd><bdi dir="auto">{selectedResult.media.album}</bdi></dd>
+                <dd><bdi dir="auto">{stripDisplayControls(selectedResult.media.album)}</bdi></dd>
               {/if}
               {#if selectedResult.media.title}
                 <dt>{m.search_detail_title()}</dt>
-                <dd><bdi dir="auto">{selectedResult.media.title}</bdi></dd>
+                <dd><bdi dir="auto">{stripDisplayControls(selectedResult.media.title)}</bdi></dd>
               {/if}
             </dl>
           {/if}
@@ -6588,6 +6573,8 @@
   message={confirmMessage}
   confirmLabel={confirmKind === 'close-tab'
     ? m.search_confirm_close_tab_btn()
+    : confirmKind === 'close-all-tabs'
+    ? m.search_close_all_tabs()
     : confirmKind === 'copy-all-links'
       ? m.search_copy_all_confirm_btn()
       : m.search_confirm_clear_btn()}
@@ -6836,6 +6823,28 @@
     color: var(--on-danger);
     background: var(--danger);
     outline-color: var(--danger);
+  }
+
+  .search-tabs-close-all {
+    flex-shrink: 0;
+    padding: 5px 10px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--font-size-sm);
+    cursor: pointer;
+    transition: color var(--transition-fast) ease, background-color var(--transition-fast) ease;
+  }
+
+  .search-tabs-close-all:hover {
+    background: var(--bg-hover);
+    color: var(--danger);
+  }
+
+  .search-tabs-close-all:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .search-tab-again:hover,

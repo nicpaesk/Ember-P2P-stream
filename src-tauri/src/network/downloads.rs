@@ -54,6 +54,13 @@ pub(super) fn insert_pending_download_bounded(
     transfer_id: String,
     download: PendingDownload,
 ) -> bool {
+    // A start or discovery sent before the row got a new control arrives late:
+    // its cancelled entry must not replace the one that is running the search.
+    if download.control.is_cancelled()
+        && pending.get(&transfer_id).is_some_and(|current| !current.control.is_cancelled())
+    {
+        return false;
+    }
     if pending.contains_key(&transfer_id)
         || pending.len() < crate::commands::transfers::MAX_PENDING_DOWNLOADS
     {
@@ -485,6 +492,17 @@ struct FolderReading {
     key: PromiseKey,
 }
 
+/// Whether a download's volume has room for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskRoom {
+    Fits,
+    /// Only the space running downloads still need stands in its way. It waits,
+    /// and starts by itself once they are done with it or removed.
+    Promised,
+    /// It would not fit with nothing else running.
+    Full,
+}
+
 /// The free space a pending download needs, judged on the volume that holds
 /// its `.part`: an unfinished download stays in the download folder it
 /// started in, which need not share a volume with the current one. One
@@ -570,7 +588,9 @@ impl<'a> PartVolumes<'a> {
     }
 
     /// [`Self::promise`] what each download with a running worker still
-    /// needs. A pending one has no worker; its own check counts it.
+    /// needs. A pending one has no worker; its own check counts it. One that
+    /// gave up its slot is receiving nothing, and any number may be waiting so:
+    /// held at their full size they left no room for the rest of the queue.
     pub(super) fn promise_running(
         &mut self,
         mgr: &TransferManager,
@@ -580,6 +600,7 @@ impl<'a> PartVolumes<'a> {
             if t.direction == TransferDirection::Download
                 && t.status == TransferStatus::Active
                 && !pending.contains_key(&t.id)
+                && !mgr.gave_up_slot(&t.id)
             {
                 let needed = self.needed(&t.id, t.total_size, t.completed_size);
                 self.promise(&t.id, needed);
@@ -592,19 +613,31 @@ impl<'a> PartVolumes<'a> {
     /// is not there does not count as full: the worker holds such a download
     /// until its drive is back, which marking it Insufficient would turn into
     /// a manual resume.
-    pub(super) fn suffices(&mut self, transfer_id: &str, needed_bytes: u64) -> bool {
+    pub(super) fn room(&mut self, transfer_id: &str, needed_bytes: u64) -> DiskRoom {
         let folder = self.folder_of(transfer_id);
         let FolderReading { probe, key, .. } = self.reading(&folder);
         if probe == DiskSpaceProbe::Missing && folder != self.current {
-            return true;
+            return DiskRoom::Fits;
         }
         // Its part file already holds every byte it will write, so the free
         // space, buffer included, has nothing left to cover for it.
         if needed_bytes == 0 && probe != DiskSpaceProbe::Missing {
-            return true;
+            return DiskRoom::Fits;
+        }
+        if !disk_space_suffices(probe, &folder, needed_bytes) {
+            return DiskRoom::Full;
         }
         let promised = self.promised.get(&key).copied().unwrap_or(0);
-        disk_space_suffices(probe, &folder, needed_bytes.saturating_add(promised))
+        let wanted = needed_bytes.saturating_add(promised).saturating_add(DISK_SPACE_BUFFER);
+        match probe {
+            DiskSpaceProbe::Available(available) if available < wanted => DiskRoom::Promised,
+            _ => DiskRoom::Fits,
+        }
+    }
+
+    /// Whether [`Self::room`] lets `transfer_id` start now.
+    pub(super) fn suffices(&mut self, transfer_id: &str, needed_bytes: u64) -> bool {
+        self.room(transfer_id, needed_bytes) == DiskRoom::Fits
     }
 }
 
@@ -904,6 +937,15 @@ pub(super) fn may_start_download_worker(mgr: &TransferManager, transfer_id: &str
     })
 }
 
+/// Whether `pending` is a download that is running but for want of sources,
+/// rather than one held back by a pause or by Max concurrent downloads.
+/// Those keep a pending entry too, for the sources found meanwhile.
+pub(super) fn pending_download_may_run(mgr: &TransferManager, pending: &PendingDownload) -> bool {
+    !pending.control.is_paused()
+        && !pending.control.is_cancelled()
+        && may_start_download_worker(mgr, &pending.transfer_id)
+}
+
 pub(super) async fn try_start_pending_download_from_known_sources(
     state: &mut NetworkState,
     transfer_id: &str,
@@ -1033,7 +1075,9 @@ async fn start_pending_download_worker(
         }
     }
 
-    if !may_start_download_worker(&*transfer_manager.read().await, transfer_id) {
+    if state.waits_for_disk_room.contains(transfer_id)
+        || !may_start_download_worker(&*transfer_manager.read().await, transfer_id)
+    {
         return false;
     }
 
@@ -1514,6 +1558,67 @@ mod disk_space_probe_tests {
         }
     }
 
+    #[test]
+    fn a_late_cancelled_entry_does_not_replace_a_live_one() {
+        let entry = |control: &Arc<TransferControl>| PendingDownload {
+            transfer_id: "t".to_string(),
+            file_hash: "0".repeat(32),
+            file_name: "t.bin".to_string(),
+            file_size: 1,
+            expected_aich: None,
+            control: control.clone(),
+            search_count: 0,
+            last_search_at: None,
+            priority: 1,
+        };
+        let (old, live) = (TransferControl::new(), TransferControl::new());
+        old.cancel();
+        let mut pending = HashMap::new();
+        assert!(insert_pending_download_bounded(&mut pending, "t".into(), entry(&old)));
+        assert!(insert_pending_download_bounded(&mut pending, "t".into(), entry(&live)));
+        assert!(!insert_pending_download_bounded(&mut pending, "t".into(), entry(&old)));
+        assert!(Arc::ptr_eq(&pending["t"].control, &live));
+    }
+
+    /// A KAD search that found a source started the download whatever it was
+    /// waiting for: queued ones ran past the cap, and one added paused read
+    /// Active with nothing behind it.
+    #[test]
+    fn a_queued_or_paused_download_may_not_run_on_the_sources_it_finds() {
+        let mut mgr = TransferManager::new(1);
+        let pending = |id: &str, control: Arc<TransferControl>| PendingDownload {
+            transfer_id: id.to_string(),
+            file_hash: "0".repeat(32),
+            file_name: format!("{id}.bin"),
+            file_size: 1,
+            expected_aich: None,
+            control,
+            search_count: 0,
+            last_search_at: None,
+            priority: 1,
+        };
+        assert!(mgr.enqueue(download_row("runs", TransferStatus::Searching, 1, 0)));
+        assert!(!mgr.enqueue(download_row("queued", TransferStatus::Searching, 1, 0)));
+        assert!(!mgr.enqueue(download_row("paused", TransferStatus::Paused, 1, 0)));
+
+        assert!(pending_download_may_run(&mgr, &pending("runs", TransferControl::new())));
+        assert!(
+            !pending_download_may_run(&mgr, &pending("queued", TransferControl::new())),
+            "over Max concurrent downloads"
+        );
+        // Added paused: the control is paused but was never cancelled.
+        let paused = TransferControl::new();
+        paused.pause();
+        assert!(!pending_download_may_run(&mgr, &pending("paused", paused)));
+        // Paused in the moment between its row and its control.
+        let stopping = TransferControl::new();
+        stopping.pause();
+        assert!(!pending_download_may_run(&mgr, &pending("runs", stopping)));
+        let cancelled = TransferControl::new();
+        cancelled.cancel();
+        assert!(!pending_download_may_run(&mgr, &pending("runs", cancelled)));
+    }
+
     /// Part files are sparse, so a running download has not taken the space
     /// it still needs: that, and what a download started this tick needs, is
     /// held against the free space every later check sees.
@@ -1560,6 +1665,38 @@ mod disk_space_probe_tests {
             !volumes.suffices(&second, 1),
             "the room is taken by the one running and the one just started"
         );
+    }
+
+    /// Room promised to running downloads is not a full disk. Marked
+    /// Insufficient, a download stayed stopped until somebody resumed it,
+    /// though the space came free by itself.
+    #[test]
+    fn a_download_only_promises_stand_in_the_way_of_waits_for_them() {
+        const GIB: u64 = 1 << 30;
+        let current = std::path::PathBuf::from("waits-folder");
+        let monitor = DiskSpaceMonitor::default();
+        {
+            let mut cache = monitor.cache.lock();
+            let reading = DiskSpaceProbe::Available(50 * GIB + DISK_SPACE_BUFFER);
+            cache.readings.insert(current.clone(), (reading, std::time::Instant::now()));
+            cache.refreshing.insert(current.clone());
+        }
+        let id = || uuid::Uuid::new_v4().to_string();
+        let (running, queued) = (id(), id());
+        let mut mgr = TransferManager::new(50);
+        mgr.active.insert(running.clone(), download_row(&running, TransferStatus::Active, 30 * GIB, 0));
+
+        let mut volumes = PartVolumes::new(&monitor, current.clone());
+        volumes.promise_running(&mgr, &HashMap::new());
+        assert_eq!(volumes.room(&queued, 20 * GIB), DiskRoom::Fits);
+        assert_eq!(volumes.room(&queued, 20 * GIB + 1), DiskRoom::Promised);
+        assert_eq!(volumes.room(&queued, 50 * GIB), DiskRoom::Promised, "it fits an otherwise idle disk");
+        assert_eq!(volumes.room(&queued, 50 * GIB + 1), DiskRoom::Full);
+
+        mgr.active.clear();
+        let mut volumes = PartVolumes::new(&monitor, current);
+        volumes.promise_running(&mgr, &HashMap::new());
+        assert_eq!(volumes.room(&queued, 50 * GIB), DiskRoom::Fits, "the running one was removed");
     }
 
     /// A part file that is not sparse (FAT32, exFAT, one made by 1.7.5) took

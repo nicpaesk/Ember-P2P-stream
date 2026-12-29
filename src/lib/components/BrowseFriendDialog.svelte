@@ -82,7 +82,7 @@
   import * as m from '$lib/paraglide/messages';
   import { translateError } from '$lib/i18n';
   import { plural } from '$lib/plural';
-  import { inertBackground, inertDuringOutro, trapTabKey } from '$lib/a11y';
+  import { inertBackground, inertDuringOutro, returnFocus, trapTabKey } from '$lib/a11y';
   import IconX from '$lib/components/IconX.svelte';
   import DialogIcon from '$lib/components/DialogIcon.svelte';
 
@@ -892,7 +892,8 @@
       downloadNote = null;
       downloadedHashes = new Set();
       downloadingHashes = new Set();
-      filterQuery = '';
+      // A search of all their files keeps the text it searched for.
+      if (!filter) filterQuery = '';
       files = [];
       resetResultViewState();
     }
@@ -996,7 +997,7 @@
       bulkConfirming = true;
       return;
     }
-    bulkConfirming = false;
+    cancelBulkConfirm();
     void downloadSelected();
   }
 
@@ -1109,6 +1110,16 @@
   function keepGoing() {
     closeThenTransfers = false;
     closeConfirming = false;
+    catchFocus();
+  }
+
+  function cancelBulkConfirm() {
+    bulkConfirming = false;
+    catchFocus();
+  }
+
+  /** Focus the dialog once a prompt that held focus is gone. */
+  function catchFocus() {
     void tick().then(() => {
       if (open && (!document.activeElement || document.activeElement === document.body)) {
         modalEl?.focus();
@@ -1121,7 +1132,7 @@
       e.preventDefault();
       e.stopPropagation();
       if (bulkConfirming) {
-        bulkConfirming = false;
+        cancelBulkConfirm();
         return;
       }
       if (closeConfirming) {
@@ -1148,13 +1159,8 @@
       });
     }
     return () => {
-      if (!open && returnFocusEl) {
-        const el = returnFocusEl;
-        returnFocusEl = null;
-        requestAnimationFrame(() => {
-          if (typeof document !== 'undefined' && document.contains(el)) el.focus();
-        });
-      }
+      returnFocus(returnFocusEl, dialogRootEl);
+      returnFocusEl = null;
     };
   });
 
@@ -1232,7 +1238,7 @@
             <p role="alert">{error}</p>
             <button type="button" class="browse-retry" onclick={() => void retryBrowse()}>{m.common_retry()}</button>
           </div>
-        {:else if files.length === 0}
+        {:else if files.length === 0 && !listedFilter}
           <div class="browse-status" role="status">{m.browse_no_files()}</div>
         {:else}
           <div class="browse-toolbar">
@@ -1379,7 +1385,7 @@
                   <button
                     type="button"
                     class="browse-secondary-btn"
-                    onclick={() => (bulkConfirming = false)}
+                    onclick={cancelBulkConfirm}
                   >{m.common_cancel()}</button>
                   <button
                     type="button"
@@ -1440,7 +1446,7 @@
           {#if refreshError}
             <div class="browse-banner browse-banner-error" role="alert" title={refreshError}>
               <span>{m.browse_refresh_failed({ time: formatClockTime(listFetchedAt, { hour: 'numeric', minute: '2-digit' }) })}</span>
-              <button type="button" class="browse-link-btn" onclick={() => void retryBrowse()}>{m.common_retry()}</button>
+              <button type="button" class="browse-link-btn" disabled={refreshing || bulkDownloading} onclick={() => void retryBrowse()}>{m.common_retry()}</button>
             </div>
           {/if}
           {#if listedFilter}

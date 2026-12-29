@@ -19,11 +19,12 @@ use crate::network::ember::dht::publish::{
     CHANNEL_NAME_MAX, CHANNEL_PIN_MAX, CHANNEL_WELCOME_MAX,
 };
 use crate::network::channel_membership::{OfferedKey, OfferedKeyOutcome, RotatingRoom};
+use crate::network::channel_presence::{self, RoomMarks};
 use crate::network::ember::crypto;
 use crate::network::{EmberPublishPending, EmberPublishResult, NetworkCommand};
 use crate::storage::database::{
     CachedChannel, ChannelEditOutcome, ChannelReplyLookup, ChannelReplyParent, Database,
-    StoredChannel, StoredChannelMember,
+    OwnerEditCommit, StoredChannel, StoredChannelMember,
 };
 #[cfg(feature = "desktop")]
 use tauri_plugin_dialog::DialogExt;
@@ -108,7 +109,9 @@ pub struct ChannelInfo {
     pub welcome: String,
     pub joined_at: i64,
     pub last_active: i64,
-    /// Members seen inside the presence window, including us.
+    /// Members in the room now, including us: `channel_presence::present_count`
+    /// for the rooms `list_channels` returns that we are in, and those seen
+    /// inside the presence window for any other row.
     pub member_count: i64,
     /// Everyone on this device's roster for the room, present or not; see
     /// `StoredChannel::roster_count`. Stable enough to rank rooms by.
@@ -243,6 +246,15 @@ pub struct ChannelMemberInfo {
     pub member_pubkey: String,
     pub nickname: String,
     pub last_seen: i64,
+    /// When they were last heard live on the mesh this session, 0 if never.
+    pub live_seen: i64,
+    /// When they signed off, by their own clock; 0 while no sign-off stands.
+    pub signed_off_at: i64,
+    /// The stretch over which every member there would have been heard
+    /// (`channel_presence::RoomHeard`), the same on every row. The page needs
+    /// it to tell a member's silence from our own.
+    pub room_heard_since: i64,
+    pub room_heard_at: i64,
     pub banned: bool,
     pub is_self: bool,
     pub moderator: bool,
@@ -269,12 +281,18 @@ fn ember_hash_for_member_pubkey(hex_pk: &str) -> String {
 }
 
 impl ChannelMemberInfo {
-    fn from_stored(row: StoredChannelMember, is_self: bool) -> Self {
+    fn from_stored(row: StoredChannelMember, is_self: bool, marks: &RoomMarks) -> Self {
         let ember_hash = ember_hash_for_member_pubkey(&row.member_pubkey);
+        let mark = marks.mark_hex(&row.member_pubkey);
         Self {
             member_pubkey: row.member_pubkey,
             nickname: row.nickname,
-            last_seen: row.last_seen,
+            // The table is a few seconds behind what we have heard.
+            last_seen: row.last_seen.max(mark.live_seen),
+            live_seen: mark.live_seen,
+            signed_off_at: mark.signed_off_at,
+            room_heard_since: marks.heard.since,
+            room_heard_at: marks.heard.at,
             banned: row.banned,
             is_self,
             moderator: row.moderator,
@@ -852,8 +870,13 @@ pub async fn list_channels(state: crate::host::State<'_, AppState>) -> Result<Ve
         let newer = db.channel_newer_status_all().unwrap_or_default();
         // The same: what fails here is a label, and joining checks for itself.
         let listed_deleted = db.registry_deleted_ids().unwrap_or_default();
+        // And a figure: without it the count of those seen lately stands.
+        let present = joined_room_counts(&db, &our_pk).unwrap_or_default();
         let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
+        for mut row in rows {
+            if let Some(count) = present.get(&row.channel_id) {
+                row.member_count = *count;
+            }
             let deleted_by_owner =
                 !row.is_owner && !row.deleted && listed_deleted.contains(&row.channel_id.to_ascii_lowercase());
             // No roster row in a room means neither flag is set there. That is
@@ -1161,6 +1184,7 @@ pub async fn create_channel(
         .try_send(NetworkCommand::AnnounceChannelPresence {
             channel_id: ident.channel_id,
             departed: false,
+            done: None,
         });
 
     let invite = ChannelInvite {
@@ -1620,6 +1644,7 @@ async fn publish_join_presence(state: &AppState, invite: &ChannelInvite, usernam
         .try_send(NetworkCommand::AnnounceChannelPresence {
             channel_id: invite.channel_id,
             departed: false,
+            done: None,
         });
 }
 
@@ -1674,6 +1699,7 @@ pub(crate) async fn step_out_of_room(state: &AppState, channel_id: &str) -> Resu
                 .try_send(NetworkCommand::AnnounceChannelPresence {
                     channel_id: id,
                     departed: true,
+                    done: None,
                 });
         }
     }
@@ -1824,16 +1850,28 @@ async fn retire_deleted_room(state: &AppState, owned: &OwnedChannel) -> Result<(
     // sealed with. The DHT notice the tombstone leaves owed is the one that
     // is retried until it lands.
     // Queued with room to wait for, not dropped on a full queue: it is the
-    // only word the members online now get.
+    // only word the members online now get. Then waited on, since it is sealed
+    // and addressed from the key and roster the purge below takes; the delete
+    // goes ahead whether or not it went out in time.
     if owned.row.in_room_now() {
-        let _ = crate::commands::errors::bounded_send(
+        let (done, sent) = tokio::sync::oneshot::channel();
+        let queued = crate::commands::errors::bounded_send(
             &state.network_tx,
             NetworkCommand::AnnounceChannelPresence {
                 channel_id: owned.channel_id,
                 departed: true,
+                done: Some(done),
             },
         )
         .await;
+        if queued.is_ok() {
+            let _ = crate::commands::errors::await_reply(
+                sent,
+                "network_busy",
+                "The network task is unavailable",
+            )
+            .await;
+        }
     }
     let db = state.db.clone();
     let id = channel_id.clone();
@@ -2013,16 +2051,43 @@ pub async fn list_channel_members(
     require_ember(&state).await?;
     let channel_id = parse_channel_id(&channel_id)?;
     let our_pk = hex::encode(state.identity.ed25519_public_key);
+    let id = channel_id_bytes(&channel_id)?;
     let db = state.db.clone();
     let rows = tokio::task::spawn_blocking(move || db.list_channel_members(&channel_id))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("channels_members_failed", "Failed to list members", e))?;
+    // After the rows, so what they are judged by is never the older of the two.
+    let marks = channel_presence::marks().lock().room(&id);
     Ok(rows
         .into_iter()
         .map(|row| {
             let is_self = row.member_pubkey.eq_ignore_ascii_case(&our_pk);
-            ChannelMemberInfo::from_stored(row, is_self)
+            ChannelMemberInfo::from_stored(row, is_self, &marks)
+        })
+        .collect())
+}
+
+/// Who is in each room we are in, counted by the rule the page draws the open
+/// room with, so the figure beside a room does not move when it is opened.
+/// Blocking.
+fn joined_room_counts(
+    db: &Database,
+    our_pk: &str,
+) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+    let mut rosters: std::collections::HashMap<String, Vec<(String, i64)>> = std::collections::HashMap::new();
+    for (channel_id, member, last_seen) in db.joined_room_members()? {
+        rosters.entry(channel_id).or_default().push((member, last_seen));
+    }
+    let now = chrono::Utc::now().timestamp();
+    Ok(rosters
+        .into_iter()
+        .filter_map(|(channel_id, rows)| {
+            let id = channel_id_bytes(&channel_id).ok()?;
+            let marks = channel_presence::marks().lock().room(&id);
+            let rows = rows.iter().map(|(member, last_seen)| (member.as_str(), *last_seen));
+            let count = channel_presence::present_count(rows, &marks, our_pk, now);
+            Some((channel_id, count))
         })
         .collect())
 }
@@ -2041,6 +2106,9 @@ pub struct ChannelPresenceConfig {
     pub mesh_fresh_secs: i64,
     /// Seen within this many seconds by any means: recently here, not online.
     pub dht_fresh_secs: i64,
+    /// Heard live, then silent for this many seconds of the stretch
+    /// [`ChannelMemberInfo::room_heard_since`] gives: offline.
+    pub silent_secs: i64,
     /// How often a member announces itself, so the UI can pick a sane redraw.
     pub beat_secs: i64,
 }
@@ -2050,6 +2118,7 @@ pub async fn channel_presence_config() -> Result<ChannelPresenceConfig, String> 
     Ok(ChannelPresenceConfig {
         mesh_fresh_secs: channel::PRESENCE_MESH_FRESH_SECS,
         dht_fresh_secs: channel::PRESENCE_FRESH_SECS,
+        silent_secs: channel::PRESENCE_SILENT_SECS,
         beat_secs: channel::PRESENCE_BEAT_SECS,
     })
 }
@@ -2937,16 +3006,24 @@ pub async fn send_channel_message(
 
 #[ember_macros::command]
 pub async fn mark_channel_messages_read(
+    app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
     channel_id: String,
 ) -> Result<(), String> {
     require_ember(&state).await?;
     let channel_id = parse_channel_id(&channel_id)?;
     let db = state.db.clone();
-    tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&channel_id))
+    let id = channel_id.clone();
+    let up_to = tokio::task::spawn_blocking(move || db.mark_channel_messages_read(&id))
         .await
         .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
         .map_err(|e| coded_ctx("channels_read_failed", "Could not mark read", e))?;
+    // Every window and browser tab counts unread for itself. A line past
+    // `up_to` was stored since, and its badge must stand.
+    let _ = app.emit(
+        "ember:channel-marked-read",
+        serde_json::json!({ "channel_id": channel_id, "up_to": up_to }),
+    );
     Ok(())
 }
 
@@ -3199,7 +3276,21 @@ async fn commit_channel_moderation(
     bans: &[[u8; 32]],
     mods: &[[u8; 32]],
 ) -> Result<(), String> {
-    commit_channel_moderation_with(state, owned, topic, welcome, bans, mods, PinFit::Shed).await
+    commit_channel_moderation_with(state, owned, topic, welcome, bans, mods, &[], PinFit::Shed).await
+}
+
+/// [`commit_channel_moderation`] for an edit that lifts `lifted`'s ban.
+#[allow(clippy::too_many_arguments)]
+async fn commit_channel_unban(
+    state: &AppState,
+    owned: &OwnedChannel,
+    topic: &str,
+    welcome: &str,
+    bans: &[[u8; 32]],
+    mods: &[[u8; 32]],
+    lifted: [u8; 32],
+) -> Result<(), String> {
+    commit_channel_moderation_with(state, owned, topic, welcome, bans, mods, &[lifted], PinFit::Shed).await
 }
 
 /// What a commit does with pins the record has no room for.
@@ -3386,6 +3477,7 @@ async fn refuse_owner_edit_during_return(state: &AppState, channel_id: &str, rot
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_channel_moderation_with(
     state: &AppState,
     owned: &OwnedChannel,
@@ -3393,9 +3485,52 @@ async fn commit_channel_moderation_with(
     welcome: &str,
     bans: &[[u8; 32]],
     mods: &[[u8; 32]],
+    lifting: &[[u8; 32]],
     pin_fit: PinFit,
 ) -> Result<(), String> {
     refuse_owner_edit_during_return(state, &owned.row.channel_id, false).await?;
+    // A moderator's ban arrives on the network task, which this lock does not
+    // hold back, so one can land after `bans` was read. A snapshot without it
+    // would lift it for the whole room; it is taken in and the edit made again.
+    let mut bans = bans.to_vec();
+    for _ in 0..UNSEEN_BAN_TRIES {
+        let unseen =
+            try_commit_channel_moderation(state, owned, topic, welcome, &bans, mods, lifting, pin_fit).await?;
+        if unseen.is_empty() {
+            return Ok(());
+        }
+        bans.extend(unseen);
+        if bans.len() > CHANNEL_BAN_LIST_MAX {
+            return Err(coded_ctx(
+                "channels_ban_list_full",
+                format!("Ban list is full (max {CHANNEL_BAN_LIST_MAX})"),
+                CHANNEL_BAN_LIST_MAX,
+            ));
+        }
+    }
+    Err(coded(
+        "channels_owner_reading",
+        "This room's bans are changing right now. Try again in a moment.",
+    ))
+}
+
+/// How often an owner edit is made again for bans that landed while it was.
+const UNSEEN_BAN_TRIES: usize = 4;
+
+/// Make the edit of [`commit_channel_moderation_with`] once. Returns the bans
+/// in force that neither `bans` nor `lifting` names, in which case nothing was
+/// changed; none when the edit was made.
+#[allow(clippy::too_many_arguments)]
+async fn try_commit_channel_moderation(
+    state: &AppState,
+    owned: &OwnedChannel,
+    topic: &str,
+    welcome: &str,
+    bans: &[[u8; 32]],
+    mods: &[[u8; 32]],
+    lifting: &[[u8; 32]],
+    pin_fit: PinFit,
+) -> Result<Vec<[u8; 32]>, String> {
     let private = owned.row.visibility == CHANNEL_KIND_PRIVATE;
     let our_pk = state.identity.ed25519_public_key;
     let tail = owner_moderation_tail(state, owned).await;
@@ -3432,8 +3567,9 @@ async fn commit_channel_moderation_with(
     let welcome_s = welcome.to_string();
     let bans_v = bans.to_vec();
     let mods_v = mods.to_vec();
-    let stamped = tokio::task::spawn_blocking(move || {
-        db.commit_owner_channel_moderation(
+    let lifting_v = lifting.to_vec();
+    let committed = tokio::task::spawn_blocking(move || {
+        db.commit_owner_channel_edit(
             &id,
             &crate::storage::database::ModerationSnapshot {
                 topic: &topic_s,
@@ -3456,14 +3592,17 @@ async fn commit_channel_moderation_with(
                 pinned_msg_ids: &tail_pins,
                 language: tail_language,
             },
+            &lifting_v,
             chrono::Utc::now().timestamp(),
         )
     })
     .await
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))?
     .map_err(|e| coded_ctx("channels_moderation_failed", "Failed to save room info", e))?;
-    let Some(stamp) = stamped else {
-        return Err(coded("channels_not_found", "Channel not found"));
+    let stamp = match committed {
+        OwnerEditCommit::Stamped(stamp) => stamp,
+        OwnerEditCommit::UnseenBans(unseen) => return Ok(unseen),
+        OwnerEditCommit::NoRoom => return Err(coded("channels_not_found", "Channel not found")),
     };
     // Signed again at the stamp the edit was stored under. Nothing about the
     // size depends on it, so this fits exactly as the check above found.
@@ -3479,7 +3618,7 @@ async fn commit_channel_moderation_with(
         &owned.ident.signing_key,
         stamp,
     ) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     // So a snapshot another device of ours signs in the same second is ordered
     // against this one as members order the two.
@@ -3502,7 +3641,7 @@ async fn commit_channel_moderation_with(
              keep the previous record until the next owner republish"
         );
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 async fn load_banned_pubkeys(
@@ -3665,10 +3804,12 @@ pub(crate) async fn self_banned_from(
 /// Presence is the only owner-liveness signal a member holds that moves on a
 /// useful timescale: `moderation_updated_at` only advances every
 /// `MODERATION_REPUBLISH_SECS`, which is six hours, so it answers "has an owner
-/// at all" rather than "is the owner here". [`channel::PRESENCE_FRESH_SECS`] is
-/// two republish intervals — the same window the roster's presence dot and
-/// `member_count` are drawn from, so a decision made here agrees with what the
-/// user is already looking at instead of inventing a second notion of online.
+/// at all" rather than "is the owner here". Anyone seen within two republish
+/// intervals counts, unless they signed off since
+/// ([`channel_presence::may_be_there`]). The roster also draws a member it was
+/// hearing as offline after a few minutes' silence, which is fit for a dot and
+/// not for this: a ban refused while the owner is there leaves the room with
+/// nothing the moderator can do about it.
 ///
 /// A proxy, not proof: a present owner can still miss a gossip frame if no path
 /// of Noise sessions carries it to them. That direction is the safe one — the
@@ -3689,11 +3830,14 @@ async fn owner_is_present(state: &AppState, row: &StoredChannel) -> bool {
     else {
         return false;
     };
-    let cutoff = chrono::Utc::now()
-        .timestamp()
-        .saturating_sub(channel::PRESENCE_FRESH_SECS);
+    let Ok(channel_id) = channel_id_bytes(&row.channel_id) else {
+        return false;
+    };
+    let marks = channel_presence::marks().lock().room(&channel_id);
+    let now = chrono::Utc::now().timestamp();
     members.iter().any(|member| {
-        member.member_pubkey.eq_ignore_ascii_case(&row.owner_pubkey) && member.last_seen >= cutoff
+        member.member_pubkey.eq_ignore_ascii_case(&row.owner_pubkey)
+            && channel_presence::may_be_there(member.last_seen, marks.mark_hex(&member.member_pubkey), now)
     })
 }
 
@@ -3907,7 +4051,7 @@ async fn rotate_channel_key(
         channel::epoch_blind(&our_seed, &state.identity.ed25519_public_key, &owned.channel_id),
     ) {
         let sealed = channel::seal_channel_key_epoch(&wrap, &owned.channel_id, next_epoch, &secret);
-        records.extend(SignedRecord::channel_key_epoch_forms(
+        let forms = SignedRecord::channel_key_epoch_forms(
             owned.channel_id,
             owned.ident.pubkey,
             &state.identity.ed25519_public_key,
@@ -3916,7 +4060,8 @@ async fn rotate_channel_key(
             &blind,
             &sealed,
             &owned.ident.signing_key,
-        ));
+        );
+        records.extend(forms.into_iter().map(|record| (state.identity.ed25519_public_key, record)));
     }
     for member in members {
         // Banned members are the point of rotating, and we already hold the key
@@ -3941,7 +4086,7 @@ async fn rotate_channel_key(
         };
         let sealed =
             channel::seal_channel_key_epoch(&wrap, &owned.channel_id, next_epoch, &secret);
-        records.extend(SignedRecord::channel_key_epoch_forms(
+        let forms = SignedRecord::channel_key_epoch_forms(
             owned.channel_id,
             owned.ident.pubkey,
             &member_pk,
@@ -3950,7 +4095,8 @@ async fn rotate_channel_key(
             &blind,
             &sealed,
             &owned.ident.signing_key,
-        ));
+        );
+        records.extend(forms.into_iter().map(|record| (member_pk, record)));
     }
     Ok(Some(RotatedKey {
         epoch: next_epoch,
@@ -3970,7 +4116,8 @@ fn next_rotation_epoch(row: &crate::storage::database::StoredChannel) -> i64 {
 /// us and to each member still entitled to it.
 struct RotatedKey {
     epoch: i64,
-    records: Vec<SignedRecord>,
+    /// Each with the member it is sealed to.
+    records: Vec<([u8; 32], SignedRecord)>,
 }
 
 /// Mint a new content key and publish the snapshot that announces it.
@@ -4041,18 +4188,34 @@ async fn hand_out_rotated_key(state: &AppState, owned: &OwnedChannel, rotated: R
     // everywhere for minutes. The walk still starts; a member who cannot find
     // their record re-asks every minute, and the owner republishes moderation
     // on a timer.
-    for record in rotated.records {
-        if let Err(e) = queue_signed_record(state, record).await {
-            tracing::warn!(
-                channel_id = %owned.row.channel_id,
-                error = %e,
-                "could not queue a rotated channel key"
-            );
-        }
-    }
+    //
+    // All in one command: a large room's records outnumber the network's
+    // publish slots, and sent one by one those past them were dropped with
+    // nobody told. The network task keeps what does not fit and sends it as
+    // slots free.
+    hand_out_key_records(state, owned, rotated.epoch, rotated.records).await;
     let _ = state
         .network_tx
         .try_send(NetworkCommand::PublishOwnedChannelSettings);
+}
+
+/// Give the network task key records of `epoch` to send, each with the member
+/// it is sealed to. Should it not take them, the owner's next pass seals the
+/// epoch again.
+async fn hand_out_key_records(
+    state: &AppState,
+    owned: &OwnedChannel,
+    epoch: i64,
+    records: Vec<([u8; 32], SignedRecord)>,
+) {
+    let command = NetworkCommand::HandOutChannelKeyRecords { channel_id: owned.channel_id, epoch, records };
+    if let Err(e) = crate::commands::errors::bounded_send(&state.network_tx, command).await {
+        tracing::warn!(
+            channel_id = %owned.row.channel_id,
+            error = %e,
+            "could not hand out the key records of epoch {epoch}"
+        );
+    }
 }
 
 /// Take a rotation back off after the snapshot that would have announced it
@@ -4127,7 +4290,7 @@ async fn reseal_current_epoch_to_member(
     let sealed = channel::seal_channel_key_epoch(&wrap, &owned.channel_id, epoch, &secret);
     // Queued rather than awaited, exactly as rotation does: the member re-asks
     // every minute until they find it, so a slow walk costs nothing but time.
-    for record in SignedRecord::channel_key_epoch_forms(
+    let forms = SignedRecord::channel_key_epoch_forms(
         owned.channel_id,
         owned.ident.pubkey,
         &member_pk,
@@ -4136,16 +4299,8 @@ async fn reseal_current_epoch_to_member(
         &blind,
         &sealed,
         &owned.ident.signing_key,
-    ) {
-        if let Err(e) = queue_signed_record(state, record).await {
-            tracing::warn!(
-                channel_id = %owned.row.channel_id,
-                member = %hex::encode(member_pk),
-                error = %e,
-                "could not queue the current room key for an unbanned member"
-            );
-        }
-    }
+    );
+    hand_out_key_records(state, owned, epoch, forms.into_iter().map(|record| (member_pk, record)).collect()).await;
     Ok(())
 }
 
@@ -4551,6 +4706,7 @@ pub async fn set_channel_message_pinned(
         &owned.row.welcome,
         &bans,
         &mods,
+        &[],
         if pinned { PinFit::Require } else { PinFit::Shed },
     )
     .await?;
@@ -5158,8 +5314,8 @@ pub async fn ban_channel_member(
         // every message the room sent afterwards, holding a key that is still
         // current. Refusing is the honest answer, because nothing this device
         // can sign would make the eviction real, and the moderator can see for
-        // themselves — same presence window as the roster dot — that the owner
-        // is the person to wait for.
+        // themselves that the owner is the person to wait for: whoever this
+        // takes for absent the roster shows as offline too.
         //
         // Public rooms are exempt: their key is derived from a pubkey anyone
         // who found the room already has, so a ban there never claimed to take
@@ -5208,13 +5364,14 @@ pub async fn unban_channel_member(
         let mut bans = load_banned_pubkeys(&state, &channel_id).await?;
         let mods = load_moderator_pubkeys(&state, &channel_id).await?;
         bans.retain(|existing| existing != &pk);
-        commit_channel_moderation(
+        commit_channel_unban(
             &state,
             &owned,
             &owned.row.topic,
             &owned.row.welcome,
             &bans,
             &mods,
+            pk,
         )
         .await?;
         // Only after the snapshot that drops them from the ban list. The other
@@ -5291,13 +5448,14 @@ pub async fn add_channel_moderator(
         }
         mods.push(pk);
     }
-    commit_channel_moderation(
+    commit_channel_unban(
         &state,
         &owned,
         &owned.row.topic,
         &owned.row.welcome,
         &bans,
         &mods,
+        pk,
     )
     .await?;
     // Appointing lifts a ban, so it owes what lifting one does: the ban may
@@ -5772,7 +5930,8 @@ const PRESENCE_PROBE_TIMEOUT_MS: u64 = 6_000;
 
 /// How recently a member must have announced themselves to be counted. Two
 /// republish intervals, so one missed announcement does not drop somebody, and
-/// the same rule the roster's presence dot uses.
+/// what the roster's presence dot allows a member known only from the DHT,
+/// which is all anyone is in a room we are not in.
 const PRESENCE_FRESH_SECS: i64 = channel::PRESENCE_FRESH_SECS;
 
 /// Count who is announcing themselves in public rooms we have not joined.
@@ -7082,19 +7241,30 @@ async fn offer_channel_transfer_from(
         }
         // Cached for the QUIC stream that will serve it, so a 2 GiB file is
         // read once here rather than again when the recipient connects.
-        let tree = crate::network::ember::attach_stream::hash_for_serving(&canonical)
-            .map_err(|e| coded_ctx("channels_xfer_failed", "Could not read that file", e))?;
+        use crate::network::ember::xfer::{read_stamped, OfferPrepareError};
+        let (tree, stamp) = read_stamped(&canonical, || {
+            crate::network::ember::attach_stream::hash_for_serving(&canonical)
+        })
+        .map_err(|e| match e {
+            OfferPrepareError::Changed => coded(
+                "channels_xfer_source_changed",
+                "The file changed or was moved before it could be offered",
+            ),
+            OfferPrepareError::Unreadable(e) => {
+                coded_ctx("channels_xfer_failed", "Could not read that file", e)
+            }
+        })?;
         if tree.file_size != meta.len() {
             return Err(coded(
                 "channels_xfer_failed",
                 "That file changed while it was being prepared",
             ));
         }
-        Ok((canonical, name, meta.len(), tree))
+        Ok((canonical, name, meta.len(), tree, stamp))
     })
     .await
     .map_err(|e| coded_ctx("channels_task_error", "Task error", e))??;
-    let (canonical, name, size, tree) = prepared;
+    let (canonical, name, size, tree, stamp) = prepared;
 
     let mut channel_id_bytes = [0u8; 16];
     hex::decode_to_slice(&channel_id, &mut channel_id_bytes)
@@ -7112,6 +7282,7 @@ async fn offer_channel_transfer_from(
             name,
             size,
             root: tree.root_hash,
+            stamp,
             tx,
         })
         .map_err(|_| coded("channels_xfer_failed", "Network is busy"))?;
@@ -7392,6 +7563,71 @@ mod tests {
             assert!(frames_for(&joined, parent, edit).is_ok(), "{what}: joiners and all at the edge");
             assert!(frames_for(&format!("{joined}a"), parent, edit).is_err(), "{what}: one byte past it");
         }
+    }
+
+    /// The figure beside a room is counted by the rule the open room is drawn
+    /// with: somebody who has closed Ember is off it at once, and we are on it
+    /// however old our own row is, but not in a room we have left.
+    ///
+    /// The marks are process-wide, so the rooms are random.
+    #[test]
+    fn the_room_list_counts_who_is_there_by_the_rosters_own_rule() {
+        let path = std::env::temp_dir().join(format!(
+            "ember-joined-room-counts-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Database::open_at(&path).expect("open db");
+        let now = chrono::Utc::now().timestamp();
+        let (us, ann, ben, old) = ("01".repeat(32), [2u8; 32], [3u8; 32], "04".repeat(32));
+        let add = || {
+            let mut id = [0u8; 16];
+            OsRng.fill_bytes(&mut id);
+            let id_hex = hex::encode(id);
+            db.insert_channel(&id_hex, &"05".repeat(32), "Den", "public", false, None, None)
+                .unwrap();
+            db.set_channel_in_room(&id_hex, true).unwrap();
+            for (member, last_seen) in [
+                (&us, now - 90_000),
+                (&hex::encode(ann), now - 5),
+                (&hex::encode(ben), now - 5),
+                (&old, now - 90_000),
+            ] {
+                db.upsert_channel_member(&id_hex, member, "", last_seen, None).unwrap();
+            }
+            (id, id_hex)
+        };
+        let (room, room_hex) = add();
+        let (_, left_hex) = add();
+        db.set_channel_in_room(&left_hex, false).unwrap();
+
+        let counts = joined_room_counts(&db, &us).unwrap();
+        assert_eq!(counts.get(&room_hex), Some(&3), "us and the two seen just now");
+        assert_eq!(counts.get(&left_hex), None, "a room we left keeps the plain count");
+
+        assert_eq!(
+            channel_presence::marks().lock().sign_off(room, &ann, now, now - 5, now),
+            channel_presence::SignOff::Applied
+        );
+        let counts = joined_room_counts(&db, &us).unwrap();
+        assert_eq!(counts.get(&room_hex), Some(&2));
+
+        let marks = channel_presence::marks().lock().room(&room);
+        let row = db
+            .list_channel_members(&room_hex)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.member_pubkey == hex::encode(ann))
+            .expect("closing Ember is not leaving the room");
+        assert_eq!(ChannelMemberInfo::from_stored(row, false, &marks).signed_off_at, now);
+
+        channel_presence::marks().lock().forget_room(&room);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A member behind a private room's key takes an invite's key only for an

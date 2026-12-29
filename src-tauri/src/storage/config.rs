@@ -99,6 +99,73 @@ fn defaults_on_its_interface(data: &str) -> AppSettings {
     settings
 }
 
+/// Run a file read again for up to half a second before giving up on it: a
+/// virus scanner or backup program holding the file lets go in moments. A
+/// file that is not there is an answer, not a failure. Blocking.
+pub(crate) fn retry_read<T>(
+    mut read: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut waits = [50u64, 150, 300].into_iter();
+    loop {
+        match read() {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => match waits.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return Err(error),
+            },
+            settled => return settled,
+        }
+    }
+}
+
+/// `std::fs::read` through [`retry_read`].
+pub(crate) fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    retry_read(|| std::fs::read(path))
+}
+
+/// What is stored at the path of `config.json`.
+#[derive(Debug, PartialEq, Eq)]
+enum StoredConfig {
+    /// Nothing: a new install.
+    Missing,
+    Text(String),
+    /// Read, but not UTF-8: damaged. Holds what of it is text.
+    NotText(String),
+}
+
+/// Read `config.json`. An error means the settings are there and could not be
+/// read just now, which says nothing about whether they are damaged.
+fn read_config(path: &Path) -> std::io::Result<StoredConfig> {
+    let bytes = retry_read(|| {
+        // An interrupted Windows replace parks the destination under a fixed
+        // backup name and leaves nothing at `path`. Reading that as "absent"
+        // means a fresh install: every setting resets and every shared folder
+        // is dropped, and the defaults are then written back over the
+        // recovered file, making the loss permanent. Restore before deciding.
+        crate::security::recover_interrupted_replace(path);
+        match std::fs::read(path) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && crate::security::interrupted_replace_backup_exists(path) =>
+            {
+                Err(std::io::Error::other(
+                    "an interrupted save left it as config.json.ember-replace-bak, which could not be renamed back",
+                ))
+            }
+            read => read,
+        }
+    });
+    match bytes {
+        Ok(bytes) => Ok(match String::from_utf8(bytes) {
+            Ok(text) => StoredConfig::Text(text),
+            Err(error) => {
+                StoredConfig::NotText(String::from_utf8_lossy(error.as_bytes()).into_owned())
+            }
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(StoredConfig::Missing),
+        Err(error) => Err(error),
+    }
+}
+
 /// Move a corrupt or semantically-invalid `config.json` aside so the user's
 /// original settings stay recoverable, returning the backup path on success.
 /// Uses a timestamp + counter so repeated failures within the same wall-clock
@@ -209,6 +276,31 @@ fn migrate_ember_default_on(settings: &mut AppSettings, config_existed: bool) ->
     (true, turned_on)
 }
 
+/// What new profiles started with before: 5 up to 1.7.5, then 10. Each release
+/// left existing profiles at the number they had.
+const EARLIER_DEFAULT_MAX_DOWNLOADS: [u32; 2] = [5, 10];
+
+/// Move a profile still at an earlier default of Max downloads to the present
+/// one, once. A default looks the same on disk as the same number chosen by
+/// hand, so someone who chose 5 or 10 is moved too and can set it back: the
+/// marker keeps it from happening again. Any other number was chosen, and stays.
+///
+/// Returns whether the config needs saving.
+fn raise_default_max_downloads(settings: &mut AppSettings) -> bool {
+    if std::mem::replace(&mut settings.max_downloads_default_raised, true) {
+        return false;
+    }
+    if EARLIER_DEFAULT_MAX_DOWNLOADS.contains(&settings.max_concurrent_downloads) {
+        info!(
+            "Raising Max downloads from its earlier default of {} to {}",
+            settings.max_concurrent_downloads,
+            crate::types::DEFAULT_MAX_DOWNLOADS
+        );
+        settings.max_concurrent_downloads = crate::types::DEFAULT_MAX_DOWNLOADS;
+    }
+    true
+}
+
 /// The overlay cannot be turned off. Flip any stored `false` so a profile that
 /// had it disabled (or a hand-edited config) still joins.
 fn force_ember_always_on(settings: &mut AppSettings) -> bool {
@@ -240,40 +332,41 @@ impl AppConfig {
 
         let config_path = app_dir.join("config.json");
 
-        // An interrupted Windows replace parks the destination under a fixed
-        // backup name and leaves nothing at `config_path`. Reading that as
-        // "absent" means a fresh install: every setting resets and every shared
-        // folder is dropped, and the defaults are then written back over the
-        // recovered file, making the loss permanent. Restore before deciding.
-        crate::security::recover_interrupted_replace(&config_path);
-        let config_existed = config_path.exists();
+        // Settings that are there but cannot be read end the launch, as an
+        // unreadable database does. Running on defaults instead would share,
+        // download and connect as the user never chose, off the network
+        // interface they bound Ember to, and the first save would then replace
+        // the real settings. Nothing is touched, so the next launch tries again.
+        let stored = match read_config(&config_path) {
+            Ok(stored) => stored,
+            Err(error) => {
+                let message = format!(
+                    "Ember could not read its settings file, so it will not start with the wrong \
+                     settings:\n\n{}\n\n{error}\n\nThe file has not been changed. Close any program \
+                     that may be using it, check that your account can open it, and start Ember again.",
+                    config_path.display()
+                );
+                #[cfg(feature = "desktop")]
+                crate::show_fatal_startup_dialog(&message);
+                anyhow::bail!("{message}");
+            }
+        };
+        let config_existed = stored != StoredConfig::Missing;
         let mut corrupt_backup: Option<PathBuf> = None;
-        let mut config_missing_during_read = false;
         let mut config_changed = false;
         let mut settings = if config_existed {
             // What an unreadable file still says of its network interface, so
             // the reset keeps Ember off any other route.
             let mut unreadable: Option<String> = None;
-            let data = match std::fs::read_to_string(&config_path) {
-                Ok(data) => Some(data),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // The file vanished between `exists()` and the read. Treat
-                    // this exactly like a fresh install rather than failing
-                    // startup on a harmless TOCTOU race.
-                    config_missing_during_read = true;
+            let data = match stored {
+                StoredConfig::Text(data) => Some(data),
+                StoredConfig::NotText(text) => {
+                    unreadable = Some(text);
+                    corrupt_backup = Some(backup_corrupt_config(&config_path, "is not UTF-8 text")?);
                     config_changed = true;
                     None
                 }
-                Err(e) => {
-                    unreadable = std::fs::read(&config_path)
-                        .ok()
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-                    let backup =
-                        backup_corrupt_config(&config_path, &format!("could not be read ({e})"))?;
-                    corrupt_backup = Some(backup);
-                    config_changed = true;
-                    None
-                }
+                StoredConfig::Missing => None,
             };
             match data.as_deref().map(parse_settings) {
                 None => unreadable.as_deref().map(defaults_on_its_interface).unwrap_or_default(),
@@ -342,7 +435,7 @@ impl AppConfig {
         // Defaults standing in for a file that could not be used are still an
         // existing profile's, which skips the wizard below: asked about silent
         // updates, as every existing profile is, rather than switched to them.
-        if config_existed && (corrupt_backup.is_some() || config_missing_during_read) {
+        if corrupt_backup.is_some() {
             settings.silent_update_enabled = false;
             settings.silent_update_offered = false;
         }
@@ -361,6 +454,7 @@ impl AppConfig {
             config_changed = true;
         }
         config_changed |= ember_migrated;
+        config_changed |= raise_default_max_downloads(&mut settings);
 
         // Migrate: old configs pointed download_folder directly at the user's
         // Downloads dir.  It should be a Ember subfolder so we don't pollute it.
@@ -393,8 +487,7 @@ impl AppConfig {
         // those builds always seeded the folder themselves, so an absent entry
         // means the user deliberately removed it and must be respected.
         if !settings.default_shared_folder_seeded {
-            let should_seed =
-                !config_existed || config_missing_during_read || corrupt_backup.is_some();
+            let should_seed = !config_existed || corrupt_backup.is_some();
             if should_seed && !settings.download_folder.is_empty() {
                 let completed_path =
                     std::path::Path::new(&settings.download_folder).join("Downloads");
@@ -469,6 +562,59 @@ impl AppConfig {
 #[cfg(test)]
 mod ember_default_on_tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ember-config-{name}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Only a file that was read can be found damaged. One that could not be
+    /// is an error, neither a new install nor a config to move aside.
+    #[test]
+    fn a_config_that_cannot_be_read_is_not_a_damaged_or_missing_one() {
+        let dir = scratch("read");
+        let path = dir.join("config.json");
+        assert_eq!(read_config(&path).unwrap(), StoredConfig::Missing);
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(read_config(&path).unwrap(), StoredConfig::Text("{}".into()));
+        std::fs::write(&path, b"{\xff}").unwrap();
+        assert_eq!(read_config(&path).unwrap(), StoredConfig::NotText("{\u{fffd}}".into()));
+
+        // A folder in its place stands in for a file that will not open.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_config(&path).is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is moved aside");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_read_that_fails_for_a_moment_is_tried_again() {
+        let mut calls = 0;
+        let read = retry_read(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(read.unwrap(), 3);
+
+        let mut calls = 0;
+        let missing: std::io::Result<()> = retry_read(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(missing.is_err());
+        assert_eq!(calls, 1, "a missing file is not waited for");
+    }
 
     /// Auto upload slots go to disk as a flag beside a count an older build
     /// accepts, and come back as Auto; a number set by hand stays that number.
@@ -622,6 +768,35 @@ mod ember_default_on_tests {
         let (older, _) = parse_settings(&written.to_string()).unwrap();
         assert!(!older.silent_update_enabled, "from before 1.7.1: off until asked");
         assert!(!older.silent_update_offered);
+    }
+
+    /// An earlier default is raised once, and only once: put back by hand it
+    /// stays. A number that was never a default was chosen.
+    #[test]
+    fn only_an_earlier_default_of_max_downloads_is_raised_and_only_once() {
+        let saved = |count: u32| {
+            let mut written = serde_json::to_value(AppSettings::default()).unwrap();
+            let fields = written.as_object_mut().unwrap();
+            fields.remove("max_downloads_default_raised");
+            fields.insert("max_concurrent_downloads".into(), count.into());
+            parse_settings(&written.to_string()).unwrap().0
+        };
+        for (count, after) in [(5, 50), (10, 50), (1, 1), (9, 9), (20, 20), (50, 50)] {
+            let mut settings = saved(count);
+            assert!(raise_default_max_downloads(&mut settings), "the marker has to be saved");
+            assert_eq!(settings.max_concurrent_downloads, after, "from {count}");
+        }
+
+        let mut settings = saved(10);
+        raise_default_max_downloads(&mut settings);
+        settings.max_concurrent_downloads = 10;
+        let (mut reread, _) = parse_settings(&settings_json(&settings).unwrap()).unwrap();
+        assert!(!raise_default_max_downloads(&mut reread));
+        assert_eq!(reread.max_concurrent_downloads, 10, "set back by hand");
+
+        let mut fresh = AppSettings::default();
+        assert!(!raise_default_max_downloads(&mut fresh), "nothing to save on a first run");
+        assert_eq!(fresh.max_concurrent_downloads, crate::types::DEFAULT_MAX_DOWNLOADS);
     }
 
     /// A config from the opt-in era stores `false` because that was the
